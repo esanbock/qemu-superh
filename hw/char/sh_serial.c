@@ -69,6 +69,7 @@ struct SHSerialState {
 
     CharFrontend chr;
     QEMUTimer fifo_timeout_timer;
+    QEMUTimer tx_ready_timer;
     uint64_t etu; /* Elementary Time Unit (ns) */
 
     qemu_irq eri;
@@ -84,6 +85,23 @@ static void sh_serial_clear_fifo(SHSerialState *s)
     s->rx_cnt = 0;
     s->rx_head = 0;
     s->rx_tail = 0;
+}
+
+static void sh_serial_update_txi(SHSerialState *s)
+{
+    if ((s->feat & SH_SERIAL_FEAT_SCIF) && s->txi) {
+        int tie = (s->scr >> 7) & 1;
+        int tde = !!(s->flags & SH_SERIAL_FLAG_TDE);
+        qemu_set_irq(s->txi, tie && tde);
+    }
+}
+
+static void sh_serial_tx_ready(void *opaque)
+{
+    SHSerialState *s = opaque;
+
+    s->flags |= SH_SERIAL_FLAG_TDE | SH_SERIAL_FLAG_TEND;
+    sh_serial_update_txi(s);
 }
 
 static void sh_serial_write(void *opaque, hwaddr offs,
@@ -114,19 +132,19 @@ static void sh_serial_write(void *opaque, hwaddr offs,
         s->brr = val;
         return;
     case 0x08: /* SCR */
+        /* CIC debug: SCR trace disabled for performance */
         /* TODO : For SH7751, SCIF mask should be 0xfb. */
         s->scr = val & ((s->feat & SH_SERIAL_FEAT_SCIF) ? 0xfa : 0xff);
         if (!(val & (1 << 5))) {
             s->flags |= SH_SERIAL_FLAG_TEND;
         }
-        if ((s->feat & SH_SERIAL_FEAT_SCIF) && s->txi) {
-            qemu_set_irq(s->txi, val & (1 << 7));
-        }
+        sh_serial_update_txi(s);
         if (!(val & (1 << 6))) {
             qemu_set_irq(s->rxi, 0);
         }
         return;
     case 0x0c: /* FTDR / TDR */
+        /* CIC debug: TX trace disabled for performance */
         if (qemu_chr_fe_backend_connected(&s->chr)) {
             ch = val;
             /*
@@ -136,7 +154,10 @@ static void sh_serial_write(void *opaque, hwaddr offs,
             qemu_chr_fe_write_all(&s->chr, &ch, 1);
         }
         s->dr = val;
-        s->flags &= ~SH_SERIAL_FLAG_TDE;
+        s->flags &= ~(SH_SERIAL_FLAG_TDE | SH_SERIAL_FLAG_TEND);
+        sh_serial_update_txi(s);
+        timer_mod(&s->tx_ready_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + s->etu * 10);
         return;
 #if 0
     case 0x14: /* FRDR / RDR */
@@ -153,6 +174,7 @@ static void sh_serial_write(void *opaque, hwaddr offs,
             if (!(val & (1 << 5))) {
                 s->flags &= ~SH_SERIAL_FLAG_TDE;
             }
+            sh_serial_update_txi(s);
             if (!(val & (1 << 4))) {
                 s->flags &= ~SH_SERIAL_FLAG_BRK;
             }
@@ -235,6 +257,7 @@ static uint64_t sh_serial_read(void *opaque, hwaddr offs,
     SHSerialState *s = opaque;
     DeviceState *d = DEVICE(s);
     uint32_t ret = UINT32_MAX;
+    /* SCIF read trace disabled for performance */
 
     if (s->feat & SH_SERIAL_FEAT_FIFODATA) {
         switch (offs) {
@@ -276,6 +299,16 @@ static uint64_t sh_serial_read(void *opaque, hwaddr offs,
             break;
         case 0x10: /* FSR */
             ret = 0;
+            /*
+             * Re-assert TDE/TEND when TE is on and no TX is in flight.
+             * Real SCIF re-asserts when the FIFO drains below the trigger;
+             * QEMU processes TX instantly, so the FIFO is always empty
+             * except during the brief tx_ready_timer window after a write.
+             */
+            if ((s->scr & (1 << 5)) &&
+                !timer_pending(&s->tx_ready_timer)) {
+                s->flags |= SH_SERIAL_FLAG_TDE | SH_SERIAL_FLAG_TEND;
+            }
             if (s->flags & SH_SERIAL_FLAG_TEND) {
                 ret |= (1 << 6);
             }
@@ -290,10 +323,6 @@ static uint64_t sh_serial_read(void *opaque, hwaddr offs,
             }
             if (s->flags & SH_SERIAL_FLAG_DR) {
                 ret |= (1 << 0);
-            }
-
-            if (s->scr & (1 << 5)) {
-                s->flags |= SH_SERIAL_FLAG_TDE | SH_SERIAL_FLAG_TEND;
             }
 
             break;
@@ -357,7 +386,6 @@ static int sh_serial_can_receive(SHSerialState *s)
     if (!(s->scr & (1 << 4))) {
         return 0;
     }
-    /* TODO: the SCI has a single receive register, not a FIFO */
     return SH_RX_FIFO_LENGTH - s->rx_cnt;
 }
 
@@ -382,6 +410,7 @@ static void sh_serial_timeout_int(void *opaque)
     if (s->rx_cnt == 0) {
         return;
     }
+    /* RX timeout trace disabled */
     s->flags |= SH_SERIAL_FLAG_DR;
     if (s->scr & (1 << 6) && s->rxi) {
         qemu_set_irq(s->rxi, 1);
@@ -391,6 +420,7 @@ static void sh_serial_timeout_int(void *opaque)
 static void sh_serial_receive1(void *opaque, const uint8_t *buf, int size)
 {
     SHSerialState *s = opaque;
+    /* RX trace disabled for performance */
 
     if (s->feat & SH_SERIAL_FEAT_SCIF) {
         int i;
@@ -403,6 +433,7 @@ static void sh_serial_receive1(void *opaque, const uint8_t *buf, int size)
             if (s->rx_cnt >= s->rtrg) {
                 s->flags |= SH_SERIAL_FLAG_RDF;
                 if (s->scr & (1 << 6) && s->rxi) {
+                    /* RXI trace disabled */
                     timer_del(&s->fifo_timeout_timer);
                     qemu_set_irq(s->rxi, 1);
                 }
@@ -474,6 +505,8 @@ static void sh_serial_realize(DeviceState *d, Error **errp)
 
     timer_init_ns(&s->fifo_timeout_timer, QEMU_CLOCK_VIRTUAL,
                   sh_serial_timeout_int, s);
+    timer_init_ns(&s->tx_ready_timer, QEMU_CLOCK_VIRTUAL,
+                  sh_serial_tx_ready, s);
     s->etu = NANOSECONDS_PER_SECOND / 9600;
 }
 
@@ -482,6 +515,7 @@ static void sh_serial_unrealize(DeviceState *dev)
     SHSerialState *s = SH_SERIAL(dev);
 
     timer_del(&s->fifo_timeout_timer);
+    timer_del(&s->tx_ready_timer);
 }
 
 static const Property sh_serial_properties[] = {

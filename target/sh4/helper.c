@@ -481,7 +481,8 @@ static void increment_urc(CPUSH4State * env)
     urb = ((env->mmucr) >> 18) & 0x3f;
     urc = ((env->mmucr) >> 10) & 0x3f;
     urc++;
-    if ((urb > 0 && urc > urb) || urc > (UTLB_SIZE - 1))
+    /* SH7780/SH7785 manual: replacement range is 0 to URBS-1 */
+    if ((urb > 0 && urc >= urb) || urc > (UTLB_SIZE - 1))
         urc = 0;
     env->mmucr = (env->mmucr & 0xffff03ff) | (urc << 10);
 }
@@ -665,8 +666,18 @@ static int get_physical_address(CPUSH4State *env, hwaddr* physical,
     }
 
     /* We need to resort to the MMU */
-    return get_mmu_address(env, physical, prot, page_size, address,
-                           access_type);
+    {
+        int ret = get_mmu_address(env, physical, prot, page_size, address,
+                                  access_type);
+        if ((address & 0xFFFFF000) == 0x7BFF0000 &&
+            ret != MMU_OK) {
+            fprintf(stderr, "[TLB-MISS] addr=0x%08lx ret=%d "
+                    "access=%d sr=0x%08x mmucr=0x%08x asid=%d pc=0x%08x\n",
+                    (unsigned long)address, ret, access_type,
+                    env->sr, env->mmucr, cur_asid(env), env->pc);
+        }
+        return ret;
+    }
 }
 
 /*
@@ -815,6 +826,8 @@ void cpu_load_tlb(CPUSH4State * env)
     if (qemu_loglevel_mask(LOG_EXACT)) {
         exact_ldtlb_check(env, entry);
     }
+
+    /* CIC debug: UTLB trace disabled for performance */
 }
 
  void cpu_sh4_invalidate_tlb(CPUSH4State *s)

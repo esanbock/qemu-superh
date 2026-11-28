@@ -225,6 +225,7 @@ int sh7785_intc_get_vector(void *opaque, int imask)
     if (ev < 0 || level <= imask) {
         return -1;
     }
+    /* CIC debug: INTC-RATE trace disabled for performance */
     return ev;
 }
 
@@ -232,6 +233,9 @@ static void sh7785_intc_onchip_set(void *opaque, int n, int level)
 {
     SH7785IntcState *s = opaque;
 
+    /* CIC debug: SCIF interrupt trace disabled for performance */
+    if (0) {
+    }
     s->onchip_level[n] = level;
     sh7785_intc_update(s);
 }

@@ -154,6 +154,10 @@ config MAC_PVG_MMIO
     bool
     depends on MAC_PVG && AARCH64
 
+config CARMINE
+    bool
+    depends on PCI
+
 config MAC_PVG_PCI
     bool
     depends on MAC_PVG && PCI

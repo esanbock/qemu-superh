@@ -355,6 +355,7 @@ static uint64_t sh7785_regfile_read(void *opaque, hwaddr addr, unsigned size)
     }
     val = s->regvals[i] >> ((a - sh7785_regs[i].addr) * 8);
     trace_sh7785_reg_read(sh7785_regs[i].name, a, size, val);
+    /* CLK-READ trace disabled for performance */
     return val;
 }
 

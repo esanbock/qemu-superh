@@ -45,3 +45,10 @@ config SH7785LCR
     imply RTL8139_PCI
     imply RTL8169_PCI
     imply IDE_SII3112
+
+config BMW_CIC
+    bool
+    default y
+    depends on SH4
+    select SH7785
+    select CARMINE
