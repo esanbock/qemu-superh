@@ -53,3 +53,5 @@ config BMW_CIC
     select SH7785
     select CARMINE
     select PFLASH_CFI02
+    select IDE_BUS
+    select IDE_DEV

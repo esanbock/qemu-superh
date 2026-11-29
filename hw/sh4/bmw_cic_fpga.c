@@ -29,6 +29,9 @@
 #include "target/sh4/cpu.h"
 #include "qom/object.h"
 #include "hw/sh4/bmw_cic_fpga.h"
+#include "hw/ide/ide-bus.h"
+#include "hw/ide/ide-internal.h"
+#include "system/blockdev.h"
 
 #define FPGA_VENDOR_ID      0x10ee  /* Xilinx */
 #define FPGA_DEVICE_ID      0x7534
@@ -67,6 +70,20 @@
 #define IPC_VERSION         0x10
 #define CIC_FPGA_IRQ_IPC    10
 
+/*
+ * Two IDE interfaces (devb-eide-hbfpga): the DVD drive is the master on
+ * the first, the hard disk the slave on the second.  Each has a small
+ * control block at its base and a standard ATA register file at +0x40
+ * with the registers 4 bytes apart (device control / alternate status
+ * at +0x78).  Both raise interrupt source 12.  The driver is told to
+ * use an FPGA DMA engine at base + 0x10000, which is not modelled.
+ */
+#define FPGA_IDE0_BASE      0x060000
+#define FPGA_IDE1_BASE      0x800000
+#define FPGA_IDE_TASKFILE   0x40
+#define FPGA_IDE_CONTROL    0x78
+#define CIC_FPGA_IRQ_IDE    12
+
 OBJECT_DECLARE_SIMPLE_TYPE(CICFpgaState, CIC_FPGA)
 
 struct CICFpgaState {
@@ -78,6 +95,9 @@ struct CICFpgaState {
 
     qemu_irq irl;           /* 0 = idle, n + 1 = IRL code n */
     uint32_t pending;       /* bit n: source n asserted */
+
+    IDEBus ide[2];
+    bool ide_irq_level[2];
 
     /* IPC core, host (B) side, with a built-in I/O controller peer */
     uint32_t ipc_int, ipc_ien;
@@ -324,6 +344,35 @@ static uint32_t ipc_data_read(CICFpgaState *s)
     return s->ipc_rxq[s->ipc_rx_head][s->ipc_rx_pos++];
 }
 
+/* Returns the bus index and sets *reg to the ATA register (8 = control) */
+static int cic_fpga_ide_decode(hwaddr addr, int *reg)
+{
+    hwaddr base = (addr & ~0xffffULL) == FPGA_IDE0_BASE ? FPGA_IDE0_BASE :
+                  (addr & ~0xffffULL) == FPGA_IDE1_BASE ? FPGA_IDE1_BASE : 1;
+    hwaddr off = addr - base;
+
+    if (base == 1) {
+        return -1;
+    }
+    if (off >= FPGA_IDE_TASKFILE && off < FPGA_IDE_TASKFILE + 8 * 4) {
+        *reg = (off - FPGA_IDE_TASKFILE) / 4;
+    } else if ((off & ~3) == FPGA_IDE_CONTROL) {
+        *reg = 8;
+    } else {
+        return -1;
+    }
+    return base == FPGA_IDE1_BASE;
+}
+
+static void cic_fpga_ide_irq(void *opaque, int n, int level)
+{
+    CICFpgaState *s = opaque;
+
+    s->ide_irq_level[n] = level;
+    cic_fpga_irq_in(s, CIC_FPGA_IRQ_IDE,
+                    s->ide_irq_level[0] || s->ide_irq_level[1]);
+}
+
 static void cic_fpga_log(const char *op, hwaddr addr, unsigned size,
                          uint32_t val)
 {
@@ -362,6 +411,16 @@ static uint64_t cic_fpga_read(void *opaque, hwaddr addr, unsigned size)
     CICFpgaState *s = opaque;
     uint32_t val = s->regs[addr >> 2];
 
+    int ide_reg, ide = cic_fpga_ide_decode(addr, &ide_reg);
+
+    if (ide >= 0) {
+        if (ide_reg == 0) {
+            return size == 4 ? ide_data_readl(&s->ide[ide], 0)
+                             : ide_data_readw(&s->ide[ide], 0);
+        }
+        return ide_reg == 8 ? ide_status_read(&s->ide[ide], 0)
+                            : ide_ioport_read(&s->ide[ide], ide_reg);
+    }
     if ((addr & ~3) == FPGA_VERSION) {
         val = FPGA_VERSION_VALUE;
     } else if (addr == IPC_DATA_B && size == 4) {
@@ -387,6 +446,29 @@ static void cic_fpga_write(void *opaque, hwaddr addr, uint64_t val,
     uint32_t mask = (size >= 4 ? 0xffffffffu : ((1u << (size * 8)) - 1))
                     << shift;
 
+    int ide_reg, ide = cic_fpga_ide_decode(addr, &ide_reg);
+
+    if (ide >= 0) {
+        if (ide_reg == 0) {
+            if (size == 4) {
+                ide_data_writel(&s->ide[ide], 0, val);
+            } else {
+                ide_data_writew(&s->ide[ide], 0, val);
+            }
+        } else if (ide_reg == 8) {
+            ide_ctrl_write(&s->ide[ide], 0, val & 0xff);
+        } else {
+            if (ide_reg == 7) {
+                static int n;
+                if (++n <= 400) {
+                    fprintf(stderr, "[FPGA-IDE] bus %d command 0x%02x\n",
+                            ide, (unsigned)val & 0xff);
+                }
+            }
+            ide_ioport_write(&s->ide[ide], ide_reg, val & 0xff);
+        }
+        return;
+    }
     if (addr == IPC_DATA_B && size == 4) {
         if (s->ipc_tx_open && s->ipc_tx_len < IPC_MAX_WORDS) {
             s->ipc_tx[s->ipc_tx_len++] = val;
@@ -428,6 +510,11 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
     pci_set_byte(&dev->config[PCI_INTERRUPT_PIN], 1);
     qdev_init_gpio_in(DEVICE(dev), cic_fpga_irq_in, CIC_FPGA_NR_IRQS);
+    for (int i = 0; i < 2; i++) {
+        ide_bus_init(&s->ide[i], sizeof(s->ide[i]), DEVICE(dev), i, 2);
+        ide_bus_init_output_irq(&s->ide[i],
+                                qemu_allocate_irq(cic_fpga_ide_irq, s, i));
+    }
     timer_init_ms(&s->ipc_timer, QEMU_CLOCK_VIRTUAL, ipc_ioc_flow, s);
     /* The capture has no EEPROM image: start erased */
     s->ioc_eeprom = g_malloc(IOC_E2P_SIZE);
@@ -467,6 +554,18 @@ static void cic_fpga_config_write(PCIDevice *dev, uint32_t addr,
         val |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
     }
     pci_default_write_config(dev, addr, val, len);
+}
+
+void cic_fpga_attach_drives(PCIDevice *dev, DriveInfo *hd, DriveInfo *dvd)
+{
+    CICFpgaState *s = CIC_FPGA(dev);
+
+    if (dvd) {
+        ide_bus_create_drive(&s->ide[0], 0, dvd);   /* master */
+    }
+    if (hd) {
+        ide_bus_create_drive(&s->ide[1], 1, hd);    /* slave */
+    }
 }
 
 void cic_fpga_setup(PCIDevice *dev, uint32_t bar0, qemu_irq irl)

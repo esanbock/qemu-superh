@@ -398,6 +398,9 @@ static void cic_init(MachineState *machine)
         s->fpga = pci_new(PCI_DEVFN(1, 0), TYPE_CIC_FPGA);
         cic_fpga_setup(s->fpga, 0xdf000000, sh7785_irl_input(s->soc));
         pci_realize_and_unref(s->fpga, pci_bus, &error_fatal);
+        /* -drive if=ide,index=0 is the hard disk, index=1 the DVD */
+        cic_fpga_attach_drives(s->fpga, drive_get(IF_IDE, 0, 0),
+                               drive_get(IF_IDE, 0, 1));
 
         extern void carmine_set_irq(PCIDevice *, qemu_irq);
         carmine_set_irq(s->carmine,
@@ -651,6 +654,7 @@ static void cic_machine_class_init(ObjectClass *oc, const void *data)
     mc->init = cic_init;
     mc->default_cpu_type = TYPE_SH7785_CPU;
     mc->default_ram_id = NULL;  /* we manage RAM ourselves */
+    mc->block_default_type = IF_IDE;
 }
 
 static const TypeInfo cic_machine_type = {
