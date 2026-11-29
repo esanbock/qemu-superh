@@ -65,10 +65,61 @@
 #define IPC_IEN_B           (FPGA_IPC_BASE + 0x1c)
 #define IPC_INT_RX          0x20
 #define IPC_INT_TXACK       0x80
+#define DSP_MSG_WORDS       512     /* 2 KiB shared memory */
+#define DSP_Q_LEN           16
 #define IPC_MAX_WORDS       72
 #define IPC_RXQ_FRAMES      16
 #define IPC_VERSION         0x10
 #define CIC_FPGA_IRQ_IPC    10
+
+/*
+ * Function blocks identify themselves through an indexed register: the
+ * driver writes an index 0..7 and reads back one identity byte.  Bytes
+ * 0..3 are the core type and revision, bytes 4..6 its build date code.
+ * The values are ones the drivers in the CIC image accept; what the real
+ * FPGA reports was not captured.
+ *
+ *   MLB (dev-mlb):      core version 55010000, 55020000 or 57010000
+ *   DSP EMIF (dspipc):  type 44, byte 2 = 01, date 06275a or 06304a
+ */
+#define FPGA_MLB_ID         0x08001c
+#define FPGA_EMIF_ID        0x040000
+
+static const struct {
+    uint32_t reg;
+    uint8_t id[8];
+} cic_fpga_ids[] = {
+    { FPGA_MLB_ID,  { 0x57, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 } },
+    { FPGA_EMIF_ID, { 0x44, 0x00, 0x01, 0x00, 0x06, 0x30, 0x4a, 0x00 } },
+};
+
+/* Returns the identity byte selected at register @addr, or -1. */
+static int cic_fpga_id_read(uint32_t addr, uint32_t index)
+{
+    for (int i = 0; i < ARRAY_SIZE(cic_fpga_ids); i++) {
+        if (cic_fpga_ids[i].reg == addr && index < 8) {
+            return cic_fpga_ids[i].id[index];
+        }
+    }
+    return -1;
+}
+
+/*
+ * Audio buffers (io-audio, deva-ctrl-hb_fpga.so).  A playback buffer has
+ * its sample FIFO at the block base and byte registers from +0x8000:
+ * +0x800c is the FIFO size in units of 64 bytes (the driver divides by
+ * it, so it must not read as zero), +0x8010/+0x8018/+0x801c are control.
+ * The capture buffer has 16-bit registers: control +0, status +4 and
+ * feature +8, whose low nibble n gives a buffer of 2^(n+1) bytes.
+ * The sizes are assumptions; the real FPGA's values were not captured.
+ */
+#define FPGA_AUDIO_PLAY_SIZE    0x800c
+#define FPGA_AUDIO_CAP_BASE     0x0e0000
+#define FPGA_AUDIO_CAP_FEATURE  0x08
+
+static const uint32_t cic_fpga_audio_play[] = {
+    0x180000, 0x160000, 0x2a0000, 0x2c0000, 0x280000,
+};
 
 /*
  * Two IDE interfaces (devb-eide-hbfpga): the DVD drive is the master on
@@ -112,6 +163,22 @@ struct CICFpgaState {
     uint8_t ioc_last_event, ioc_last_data, ioc_status_len;
     uint8_t *ioc_eeprom;
     QEMUTimer ipc_timer;
+    QEMUTimer ioc_status_timer;
+    unsigned ioc_status_period_ms;
+    /* audio DSP stand-in */
+    uint32_t dsp_ctrl, dsp_int, dsp_ien, dsp_imask;
+    uint32_t dsp_mtx, dsp_mrx, dsp_ctx, dsp_crx, dsp_crx_count;
+    uint32_t dsp_todo;          /* events to raise when dsp_timer fires */
+    uint32_t dsp_todo_crx;
+    QEMUTimer dsp_timer;
+    /* messages to the host: the DSP's side of the shared memory, a queue */
+    uint32_t dsp_out[DSP_MSG_WORDS];
+    uint32_t dsp_q[DSP_Q_LEN][1 + DSP_MSG_WORDS];   /* mailbox, data */
+    unsigned dsp_q_head, dsp_q_count;
+    bool dsp_out_busy;          /* host has not fetched the last one yet */
+    QEMUTimer dsp_out_timer;
+    QEMUTimer dsp_alive_timer;
+    uint32_t dsp_msg_id;
 };
 
 static void cic_fpga_update_irl(CICFpgaState *s)
@@ -194,6 +261,23 @@ static void ipc_ioc_flow(void *opaque)
     }
     ipc_ioc_send(s, f, sizeof(f));
     ipc_ioc_status(s, 0, 0);    /* then the controller's first status */
+    timer_mod(&s->ioc_status_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ioc_status_period_ms);
+}
+
+/*
+ * The application reads the controller's status with a 1.5 s timeout and
+ * treats a timeout as a dead link, so the status is repeated cyclically.
+ */
+static void ipc_ioc_status_tick(void *opaque)
+{
+    CICFpgaState *s = opaque;
+
+    if (s->ipc_rx_count < 2) {
+        ipc_ioc_status(s, 0, 0);
+    }
+    timer_mod(&s->ioc_status_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + s->ioc_status_period_ms);
 }
 
 /*
@@ -373,6 +457,310 @@ static void cic_fpga_ide_irq(void *opaque, int n, int level)
                     s->ide_irq_level[0] || s->ide_irq_level[1]);
 }
 
+/*
+ * Audio DSP (TI DRA300) behind the EMIF block at 0x040000, as dev-dspipc
+ * (dspipc-dra300.so) uses it.  Host and DSP share a memory window at
+ * +0x8000 and exchange through two register pairs:
+ *
+ *   0x08  control: bit 0 interrupt enable, bit 1 DSP out of reset,
+ *         bit 4 start the downloaded application
+ *   0x20  interrupt status, 0x24 the same masked; writing ones clears
+ *   0x28  interrupt enable, 0x2c interrupt mask
+ *   0x30  write: mailbox to the DSP (type << 16 | length), the data is in
+ *         the shared memory; read: mailbox from the DSP
+ *   0x34  write: control value to the DSP; read: control value from it
+ *   0x38  number of control values the DSP has sent
+ *
+ * Interrupt causes: bit 0 message from the DSP, bit 1 the DSP has taken
+ * the host's mailbox, bit 2 control value from the DSP.
+ *
+ * There is no DSP: this stand-in gives the answers its boot loader and
+ * firmware would.  Boot: loader started -> control value 0xabcd;
+ * download command (mailbox type 4) -> 0xd00f; application started ->
+ * 0x1234.
+ */
+#define FPGA_EMIF_BASE      0x040000
+#define EMIF_CTRL           0x08
+#define EMIF_INT_STAT       0x20
+#define EMIF_INT_PEND       0x24
+#define EMIF_INT_ENA        0x28
+#define EMIF_INT_MASK       0x2c
+#define EMIF_MAILBOX        0x30
+#define EMIF_CONTROL        0x34
+#define EMIF_CRX_COUNT      0x38
+#define EMIF_DPRAM          0x8000
+#define EMIF_CTRL_IEN       0x01
+#define EMIF_CTRL_RUN       0x02
+#define EMIF_CTRL_START     0x10
+#define EMIF_INT_MRX        0x01
+#define EMIF_INT_MTX        0x02
+#define EMIF_INT_CRX        0x04
+#define EMIF_MBOX_DOWNLOAD  4
+#define DSP_ACK_LOADER      0xabcd
+#define DSP_ACK_DOWNLOAD    0xd00f
+#define DSP_ACK_APP         0x1234
+#define CIC_FPGA_IRQ_DSP    13
+
+/*
+ * Messages.  The mailbox word is class << 30 | channel << 16 | length.
+ * Class 1 are the link's internal messages: channel 1 administration,
+ * 2 and 3 text the DSP prints or logs.  A message starts with a 16-byte
+ * header {id, type, ...}; an administration message continues with a
+ * command and its arguments.  Command 2 exchanges the protocol version
+ * (major, minor, patch); the driver wants major 3.
+ */
+#define DSP_MBOX_INTERNAL   0x40000000
+#define DSP_CH_ADMIN        1
+#define DSP_ADMIN_VERSION   2
+#define DSP_VERSION_MAJOR   3
+/*
+ * Command 3 announces up to four channels: a count, then {number, type,
+ * priority} each.  Type 0x80000000 is a command channel, for which the
+ * driver creates /dev/dspipc/dra300.0/command_<number>i and ...o.  The
+ * application opens command channels 0x11 and 0x1e.
+ */
+#define DSP_ADMIN_ADDCHANNEL    3
+#define DSP_CHTYPE_COMMAND      0x80000000
+/*
+ * Class 2 are messages on a command channel: the 16-byte header {0, id,
+ * 0, 0} and the client's data.
+ *
+ * Channel 0x1e is the application's DSP heartbeat: it sends the 32-bit
+ * value 1 ("version info") and wants the same back, then a one-byte
+ * "alive" message at least once a second.
+ * Channel 0x11 carries the internal amplifier's function-block messages
+ * (volume, tone and fader tables ...); they are accepted and not answered.
+ */
+#define DSP_MBOX_COMMAND        0x80000000
+#define DSP_CH_AMPLIFIER        0x11
+#define DSP_CH_HEARTBEAT        0x1e
+#define DSP_ALIVE_PERIOD_MS     500
+#define DSP_CH_PRIORITY         2       /* 0..4 */
+
+static void dsp_update_irq(CICFpgaState *s);
+
+/* Hand the next queued message to the host if it is ready for one. */
+static void dsp_out_next(void *opaque)
+{
+    CICFpgaState *s = opaque;
+    uint32_t *m;
+
+    if (s->dsp_out_busy || !s->dsp_q_count || (s->dsp_int & EMIF_INT_MRX)) {
+        return;
+    }
+    m = s->dsp_q[s->dsp_q_head];
+    s->dsp_q_head = (s->dsp_q_head + 1) % DSP_Q_LEN;
+    s->dsp_q_count--;
+    memcpy(s->dsp_out, m + 1, sizeof(s->dsp_out));
+    s->dsp_mrx = m[0];
+    s->dsp_out_busy = true;
+    s->dsp_int |= EMIF_INT_MRX;
+    if ((m[0] & 0xffff) != 17) {        /* not the alive message */
+        fprintf(stderr, "[DSP] message to host 0x%08x:", m[0]);
+        for (unsigned i = 0; i < MIN(((m[0] & 0xffff) + 3) / 4, 24); i++) {
+            fprintf(stderr, " %08x", m[1 + i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    dsp_update_irq(s);
+}
+
+static void dsp_send_raw(CICFpgaState *s, uint32_t mbox, const void *data,
+                         unsigned len)
+{
+    uint32_t *m;
+
+    if (s->dsp_q_count == DSP_Q_LEN || len > DSP_MSG_WORDS * 4) {
+        fprintf(stderr, "[DSP] message to host dropped\n");
+        return;
+    }
+    m = s->dsp_q[(s->dsp_q_head + s->dsp_q_count++) % DSP_Q_LEN];
+    memset(m, 0, sizeof(s->dsp_q[0]));
+    m[0] = mbox | len;
+    memcpy(m + 1, data, len);
+    timer_mod(&s->dsp_out_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
+}
+
+static void dsp_send(CICFpgaState *s, unsigned chan, const uint32_t *words,
+                     unsigned nwords)
+{
+    dsp_send_raw(s, DSP_MBOX_INTERNAL | chan << 16, words, nwords * 4);
+}
+
+/* A message on a command channel, as the DSP firmware would send it. */
+static void dsp_send_command(CICFpgaState *s, unsigned chan,
+                             const uint8_t *data, unsigned len)
+{
+    uint8_t buf[16 + 256] = { 0 };
+
+    assert(len <= 256);
+    stl_le_p(buf + 4, ++s->dsp_msg_id);
+    memcpy(buf + 16, data, len);
+    dsp_send_raw(s, DSP_MBOX_COMMAND | chan << 16, buf, 16 + len);
+}
+
+static void dsp_alive(void *opaque)
+{
+    CICFpgaState *s = opaque;
+    static const uint8_t alive[1] = { 1 };
+
+    if (s->dsp_q_count < 2) {
+        dsp_send_command(s, DSP_CH_HEARTBEAT, alive, sizeof(alive));
+    }
+    timer_mod(&s->dsp_alive_timer,
+              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + DSP_ALIVE_PERIOD_MS);
+}
+
+/* A complete message from the host is in the shared memory. */
+static void dsp_host_message(CICFpgaState *s)
+{
+    const uint32_t *w = &s->regs[(FPGA_EMIF_BASE + EMIF_DPRAM) >> 2];
+    unsigned chan = (s->dsp_mtx >> 16) & 0x3fff;
+    unsigned nwords = (s->dsp_mtx & 0xffff) / 4;
+
+    if ((s->dsp_mtx & 0xc0000000) == DSP_MBOX_COMMAND) {
+        if (chan == DSP_CH_HEARTBEAT && nwords == 5) {
+            /* version info: echo it, then start the alive messages */
+            dsp_send_command(s, chan, (const uint8_t *)&w[4], 4);
+            timer_mod(&s->dsp_alive_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
+                      DSP_ALIVE_PERIOD_MS);
+        }
+        return;
+    }
+    if ((s->dsp_mtx & 0xc0000000) != DSP_MBOX_INTERNAL) {
+        return;
+    }
+    if (chan == DSP_CH_ADMIN && nwords >= 5 && w[4] == DSP_ADMIN_VERSION) {
+        uint32_t r[8] = { w[0], w[1], 0, 0,
+                          DSP_ADMIN_VERSION, DSP_VERSION_MAJOR, 0, 0 };
+        uint32_t ch[12] = { w[0] + 1, w[1], 0, 0,
+                            DSP_ADMIN_ADDCHANNEL, 2,
+                            0x11, DSP_CHTYPE_COMMAND, DSP_CH_PRIORITY,
+                            0x1e, DSP_CHTYPE_COMMAND, DSP_CH_PRIORITY };
+
+        dsp_send(s, DSP_CH_ADMIN, r, ARRAY_SIZE(r));
+        dsp_send(s, DSP_CH_ADMIN, ch, ARRAY_SIZE(ch));
+    }
+}
+
+static void dsp_update_irq(CICFpgaState *s)
+{
+    cic_fpga_irq_in(s, CIC_FPGA_IRQ_DSP,
+                    (s->dsp_ctrl & EMIF_CTRL_IEN) &&
+                    (s->dsp_int & s->dsp_ien & ~s->dsp_imask));
+}
+
+static void dsp_event(CICFpgaState *s, uint32_t ints, uint32_t crx)
+{
+    s->dsp_todo |= ints;
+    if (ints & EMIF_INT_CRX) {
+        s->dsp_todo_crx = crx;
+    }
+    timer_mod(&s->dsp_timer, qemu_clock_get_us(QEMU_CLOCK_VIRTUAL) + 500);
+}
+
+static void dsp_timer_cb(void *opaque)
+{
+    CICFpgaState *s = opaque;
+
+    if (s->dsp_todo & EMIF_INT_CRX) {
+        s->dsp_crx = s->dsp_todo_crx;
+        s->dsp_crx_count++;
+        fprintf(stderr, "[DSP] control value 0x%04x to host\n", s->dsp_crx);
+    }
+    if ((s->dsp_todo & EMIF_INT_MTX) && (s->dsp_mtx >> 16) > 4) {
+        /* a message, not a firmware download block: show it */
+        unsigned len = MIN(s->dsp_mtx & 0xffff, 256);
+        const uint8_t *d = (const uint8_t *)
+                           &s->regs[(FPGA_EMIF_BASE + EMIF_DPRAM) >> 2];
+
+        fprintf(stderr, "[DSP] host message 0x%08x:", s->dsp_mtx);
+        for (unsigned i = 0; i < len; i++) {
+            fprintf(stderr, "%s%02x", i % 4 ? "" : " ", d[i]);
+        }
+        fprintf(stderr, "\n");
+        dsp_host_message(s);
+    }
+    s->dsp_int |= s->dsp_todo;
+    s->dsp_todo = 0;
+    dsp_update_irq(s);
+}
+
+static bool dsp_read(CICFpgaState *s, uint32_t reg, uint32_t *val)
+{
+    switch (reg) {
+    case EMIF_CTRL:         *val = s->dsp_ctrl; break;
+    case EMIF_INT_STAT:     *val = s->dsp_int; break;
+    case EMIF_INT_PEND:     *val = s->dsp_int & s->dsp_ien & ~s->dsp_imask;
+                            break;
+    case EMIF_INT_ENA:      *val = s->dsp_ien; break;
+    case EMIF_INT_MASK:     *val = s->dsp_imask; break;
+    case EMIF_MAILBOX:
+        *val = s->dsp_mrx;
+        if (s->dsp_out_busy) {
+            /* fetched; leave the host time to copy the data out */
+            s->dsp_out_busy = false;
+            timer_mod(&s->dsp_out_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
+        }
+        break;
+    case EMIF_CONTROL:      *val = s->dsp_crx; break;
+    case EMIF_CRX_COUNT:    *val = s->dsp_crx_count; break;
+    default:
+        return false;
+    }
+    return true;
+}
+
+static bool dsp_write(CICFpgaState *s, uint32_t reg, uint32_t val)
+{
+    uint32_t rise;
+
+    switch (reg) {
+    case EMIF_CTRL:
+        rise = val & ~s->dsp_ctrl;
+        s->dsp_ctrl = val;
+        if (rise & EMIF_CTRL_RUN) {
+            dsp_event(s, EMIF_INT_CRX, DSP_ACK_LOADER);
+        }
+        if (rise & EMIF_CTRL_START) {
+            dsp_event(s, EMIF_INT_CRX, DSP_ACK_APP);
+        }
+        break;
+    case EMIF_INT_STAT:
+    case EMIF_INT_PEND:
+        s->dsp_int &= ~val;
+        break;
+    case EMIF_INT_ENA:      s->dsp_ien = val; break;
+    case EMIF_INT_MASK:     s->dsp_imask = val; break;
+    case EMIF_MAILBOX:
+        s->dsp_mtx = val;
+        if ((val >> 16) <= 4) {
+            static unsigned n;
+            if (n++ < 8 || (val >> 16) != 3) {
+                fprintf(stderr, "[DSP] download block: type %u length %u\n",
+                        val >> 16, val & 0xffff);
+            }
+        }
+        if ((val >> 16) == EMIF_MBOX_DOWNLOAD) {
+            dsp_event(s, EMIF_INT_MTX | EMIF_INT_CRX, DSP_ACK_DOWNLOAD);
+        } else {
+            dsp_event(s, EMIF_INT_MTX, 0);
+        }
+        return true;
+    case EMIF_CONTROL:
+        s->dsp_ctx = val;
+        fprintf(stderr, "[DSP] control value 0x%04x from host\n", val);
+        return true;
+    default:
+        return false;
+    }
+    dsp_update_irq(s);
+    return true;
+}
+
 static void cic_fpga_log(const char *op, hwaddr addr, unsigned size,
                          uint32_t val)
 {
@@ -384,6 +772,13 @@ static void cic_fpga_log(const char *op, hwaddr addr, unsigned size,
 
     if (addr == FPGA_INT_LVL_MASK) {
         return;     /* touched on every interrupt */
+    }
+    if (addr >= FPGA_EMIF_BASE + EMIF_DPRAM && addr < FPGA_EMIF_BASE + 0x10000) {
+        return;     /* DSP shared memory */
+    }
+    if (addr >= FPGA_EMIF_BASE + EMIF_CTRL &&
+        addr <= FPGA_EMIF_BASE + EMIF_CRX_COUNT) {
+        return;     /* DSP link registers: see the [DSP] lines */
     }
     if (++count <= 4000) {
         fprintf(stderr, "[FPGA] %s%u 0x%06x %s 0x%08x pr=%08x\n", op, size,
@@ -423,6 +818,15 @@ static uint64_t cic_fpga_read(void *opaque, hwaddr addr, unsigned size)
     }
     if ((addr & ~3) == FPGA_VERSION) {
         val = FPGA_VERSION_VALUE;
+    } else if (cic_fpga_id_read(addr & ~3, val) >= 0) {
+        val = cic_fpga_id_read(addr & ~3, val);
+    } else if ((addr & ~0xff) == FPGA_EMIF_BASE &&
+               dsp_read(s, addr & 0xfc, &val)) {
+        /* val set */
+    } else if (addr >= FPGA_EMIF_BASE + EMIF_DPRAM &&
+               addr < FPGA_EMIF_BASE + EMIF_DPRAM + sizeof(s->dsp_out)) {
+        /* the host reads what the DSP wrote, not its own data */
+        val = s->dsp_out[(addr - FPGA_EMIF_BASE - EMIF_DPRAM) >> 2];
     } else if (addr == IPC_DATA_B && size == 4) {
         return ipc_data_read(s);
     } else if ((addr & ~3) == IPC_INT_B) {
@@ -467,6 +871,11 @@ static void cic_fpga_write(void *opaque, hwaddr addr, uint64_t val,
             }
             ide_ioport_write(&s->ide[ide], ide_reg, val & 0xff);
         }
+        return;
+    }
+    if ((addr & ~0xff) == FPGA_EMIF_BASE && size == 4 &&
+        dsp_write(s, addr & 0xfc, val)) {
+        cic_fpga_log("W", addr, size, val);
         return;
     }
     if (addr == IPC_DATA_B && size == 4) {
@@ -516,6 +925,13 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
                                 qemu_allocate_irq(cic_fpga_ide_irq, s, i));
     }
     timer_init_ms(&s->ipc_timer, QEMU_CLOCK_VIRTUAL, ipc_ioc_flow, s);
+    timer_init_us(&s->dsp_timer, QEMU_CLOCK_VIRTUAL, dsp_timer_cb, s);
+    timer_init_ms(&s->dsp_out_timer, QEMU_CLOCK_VIRTUAL, dsp_out_next, s);
+    timer_init_ms(&s->dsp_alive_timer, QEMU_CLOCK_VIRTUAL, dsp_alive, s);
+    timer_init_ms(&s->ioc_status_timer, QEMU_CLOCK_VIRTUAL,
+                  ipc_ioc_status_tick, s);
+    s->ioc_status_period_ms = getenv("CIC_IOC_PERIOD_MS") ?
+                              atoi(getenv("CIC_IOC_PERIOD_MS")) : 500;
     /* The capture has no EEPROM image: start erased */
     s->ioc_eeprom = g_malloc(IOC_E2P_SIZE);
     memset(s->ioc_eeprom, 0xff, IOC_E2P_SIZE);
@@ -538,6 +954,12 @@ static void cic_fpga_reset_exit(Object *obj, ResetType type)
     PCIDevice *d = &s->pci;
 
     s->regs[FPGA_INT_LVL_MASK >> 2] = 0x7fff;
+    for (int i = 0; i < ARRAY_SIZE(cic_fpga_audio_play); i++) {
+        /* 8 KiB playback FIFO */
+        s->regs[(cic_fpga_audio_play[i] + FPGA_AUDIO_PLAY_SIZE) >> 2] = 0x80;
+    }
+    /* 4 KiB capture buffer */
+    s->regs[(FPGA_AUDIO_CAP_BASE + FPGA_AUDIO_CAP_FEATURE) >> 2] = 0x000b;
     if (s->bar0_preset) {
         pci_default_write_config(d, PCI_BASE_ADDRESS_0, s->bar0_preset, 4);
         pci_default_write_config(d, PCI_COMMAND,
