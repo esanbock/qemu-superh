@@ -1,15 +1,12 @@
 /*
- * Fujitsu MB86297 "Carmine" GPU — minimal stub for BMW CIC emulation
+ * Fujitsu MB86297 "Carmine" GPU — stub for BMW CIC emulation
  *
- * The real Carmine is a 2D/3D GPU with display controller, geometry
- * engine, and video capture.  This stub provides:
- *   - Correct PCI vendor/device IDs so QNX's devg-carmine finds the device
- *   - BAR0: register space (returns safe defaults for probed registers)
- *   - BAR2: 32 MiB VRAM backed by a QEMU graphic console for VNC/display
+ * Provides enough register emulation for QNX's devg-carmine.so to
+ * initialise and render to the framebuffer.  The display surface is
+ * served to the host via QEMU's graphic console (VNC / GTK / …).
  *
- * The display surface is fixed at 800×480 ARGB8888 (the BMW CIC's native
- * resolution).  Whatever the guest writes into the VRAM framebuffer at
- * offset 0 is rendered to the QEMU display, viewable via -vnc :0.
+ * Register map derived from the Linux fb_carmine driver and the
+ * CIC's own devg-carmine config files.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -18,17 +15,23 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qemu/log.h"
+#include "qemu/bswap.h"
+#include "qemu/timer.h"
 #include "hw/pci/pci_device.h"
+#include "hw/core/irq.h"
 #include "ui/console.h"
 #include "ui/qemu-pixman.h"
 #include "qapi/error.h"
 #include "qom/object.h"
+#include "hw/core/resettable.h"
+#include "hw/core/cpu.h"
+#include "target/sh4/cpu.h"
 
 #define CARMINE_VENDOR_ID       0x10cf  /* Fujitsu */
 #define CARMINE_DEVICE_ID       0x202b  /* MB86297 Carmine */
 
-#define CARMINE_VRAM_SIZE       (32 * MiB)
-#define CARMINE_REG_SIZE        (2 * MiB)
+#define CARMINE_VRAM_SIZE       (128 * MiB)
+#define CARMINE_REG_SIZE        (8 * MiB)
 
 #define CARMINE_WIDTH           800
 #define CARMINE_HEIGHT          480
@@ -36,28 +39,19 @@
 #define CARMINE_STRIDE          (CARMINE_WIDTH * CARMINE_BPP)
 
 /*
- * Register map (offsets within BAR0).  Only the handful that
- * devg-carmine probes during init are listed; everything else is
- * accepted silently and returns the last written value.
+ * PCI resources of the real chip (Linux carminefb, QNX devg-carmine):
+ * BAR2 is the video memory, BAR3 the register block.  Register blocks
+ * inside BAR3:
  */
-#define CARMINE_REG_DISP_REV        0x00000     /* display block revision */
-#define CARMINE_REG_DISP_STATUS     0x00004
-#define CARMINE_REG_VRAM_STATUS     0x00010     /* VRAM ready */
-#define CARMINE_REG_INT_STATUS      0x00020
-#define CARMINE_REG_INT_MASK        0x00024
+#define CARMINE_MEMORY_BAR      2
+#define CARMINE_CONFIG_BAR      3
 
-/* Display controller (DC) registers — in a sub-block at 0x1_0000 */
-#define CARMINE_DC_BASE             0x10000
-#define CARMINE_DC_STATUS           (CARMINE_DC_BASE + 0x00)
-#define CARMINE_DC_LCONFIG(n)       (CARMINE_DC_BASE + 0x100 + (n) * 0x100)
-#define CARMINE_DC_LWIDTH(n)        (CARMINE_DC_BASE + 0x104 + (n) * 0x100)
-#define CARMINE_DC_LHEIGHT(n)       (CARMINE_DC_BASE + 0x108 + (n) * 0x100)
-#define CARMINE_DC_LADDR(n)         (CARMINE_DC_BASE + 0x10C + (n) * 0x100)
-#define CARMINE_DC_LSTRIDE(n)       (CARMINE_DC_BASE + 0x110 + (n) * 0x100)
-
-/* Drawing engine ID at 0x2_0000 */
-#define CARMINE_DE_BASE             0x20000
-#define CARMINE_DE_STATUS           (CARMINE_DE_BASE + 0x00)
+#define CARMINE_GRAPH_REG       0x000000
+#define CARMINE_DISP0_REG       0x100000
+#define CARMINE_DISP1_REG       0x140000
+#define CARMINE_WB_REG          0x180000
+#define CARMINE_DCTL_REG        0x300000
+#define CARMINE_CTL_REG         0x400000
 
 #define TYPE_CARMINE "carmine"
 OBJECT_DECLARE_SIMPLE_TYPE(CarmineState, CARMINE)
@@ -69,8 +63,96 @@ struct CarmineState {
     MemoryRegion vram;
     MemoryRegion regs;
 
-    uint32_t    reg_store[CARMINE_REG_SIZE / 4];
+    uint32_t    *reg_store;
+
+    uint32_t    *shadow;        /* composed 800x480 XRGB picture */
+    bool        surface_set;
+
+    uint32_t    bar2_preset;
+    uint32_t    bar3_preset;
+
+    qemu_irq    irq;            /* board interrupt line (INTA#) */
+    QEMUTimer   vsync_timer;
+    int         fifo_need;      /* parameter words still expected */
+    uint32_t    fifo_arg[2];
 };
+
+/* CTL block: interrupt status (write 1 to clear) and enable */
+#define CARMINE_CTL_INT_STATUS  (CARMINE_CTL_REG + 0x00)
+#define CARMINE_CTL_INT_ENABLE  (CARMINE_CTL_REG + 0x04)
+#define CARMINE_INT_DL_DONE     0x800
+
+/* Draw engine FIFO */
+#define CARMINE_FIFO_STATUS     (CARMINE_GRAPH_REG + 0x28000)
+#define CARMINE_FIFO_DATA       (CARMINE_GRAPH_REG + 0x28400)
+#define CARMINE_CMD_RUN_DL      0x34000000  /* + VRAM offset, word count */
+
+static void carmine_update_irq(CarmineState *s)
+{
+    uint32_t pend = s->reg_store[CARMINE_CTL_INT_STATUS >> 2] &
+                    s->reg_store[CARMINE_CTL_INT_ENABLE >> 2];
+    static int last = -1;
+
+    if (!!pend != last) {
+        static int n;
+        last = !!pend;
+        if (++n <= 60) {
+            fprintf(stderr, "[Carmine] IRQ %s (status=0x%08x enable=0x%08x)\n",
+                    pend ? "raise" : "lower",
+                    s->reg_store[CARMINE_CTL_INT_STATUS >> 2],
+                    s->reg_store[CARMINE_CTL_INT_ENABLE >> 2]);
+        }
+    }
+    if (s->irq) {
+        qemu_set_irq(s->irq, !!pend);
+    }
+}
+
+/* Display 0 vertical sync: interrupt status bit 2, 60 Hz */
+#define CARMINE_INT_VSYNC0      0x004
+
+static void carmine_vsync(void *opaque)
+{
+    CarmineState *s = opaque;
+
+    s->reg_store[CARMINE_CTL_INT_STATUS >> 2] |= CARMINE_INT_VSYNC0;
+    carmine_update_irq(s);
+    timer_mod(&s->vsync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND / 60);
+}
+
+/* Run a display list held in VRAM.  Nothing is drawn yet; it is logged. */
+static void carmine_run_dl(CarmineState *s, uint32_t addr, uint32_t count)
+{
+    static int n;
+
+    if (++n <= 40) {
+        uint32_t *v = memory_region_get_ram_ptr(&s->vram);
+        uint32_t i;
+
+        fprintf(stderr, "[Carmine] DL #%d at vram+0x%08x, %u words:", n,
+                addr, count);
+        for (i = 0; i < count && i < 96 &&
+                    addr + i * 4 < CARMINE_VRAM_SIZE; i++) {
+            fprintf(stderr, " %08x", v[(addr >> 2) + i]);
+        }
+        fprintf(stderr, "\n");
+    }
+    s->reg_store[CARMINE_CTL_INT_STATUS >> 2] |= CARMINE_INT_DL_DONE;
+    carmine_update_irq(s);
+}
+
+static void carmine_fifo_write(CarmineState *s, uint32_t val)
+{
+    if (s->fifo_need) {
+        s->fifo_arg[2 - s->fifo_need] = val;
+        if (--s->fifo_need == 0) {
+            carmine_run_dl(s, s->fifo_arg[0], s->fifo_arg[1]);
+        }
+    } else if (val == CARMINE_CMD_RUN_DL) {
+        s->fifo_need = 2;
+    }
+}
 
 /* ------------------------------------------------------------------ */
 /*  Register access                                                    */
@@ -79,87 +161,246 @@ struct CarmineState {
 static uint64_t carmine_reg_read(void *opaque, hwaddr addr, unsigned size)
 {
     CarmineState *s = opaque;
-    uint32_t idx = (addr & (CARMINE_REG_SIZE - 1)) >> 2;
+    uint32_t off = addr & (CARMINE_REG_SIZE - 1) & ~3u;
+    uint32_t val = s->reg_store[off >> 2];
+    static int rd_count;
 
-    switch (addr & (CARMINE_REG_SIZE - 1)) {
-    case CARMINE_REG_DISP_REV:
-        return 0x02970001;              /* "Carmine rev 1" */
-    case CARMINE_REG_VRAM_STATUS:
-        return 0x1;                     /* VRAM ready */
-    case CARMINE_REG_INT_STATUS:
-        return 0;                       /* no pending interrupts */
-    case CARMINE_DC_STATUS:
-        return 0x1;                     /* display controller ready */
-    case CARMINE_DE_STATUS:
-        return 0x1;                     /* drawing engine idle */
-    default:
-        if (idx < ARRAY_SIZE(s->reg_store)) {
-            return s->reg_store[idx];
-        }
-        return 0;
+    if (off == CARMINE_GRAPH_REG + 0x28000) {
+        /*
+         * Draw engine FIFO status as devg-carmine uses it: bits 21:15 are
+         * the free entries (it waits for more than 37), bit 14 is "busy".
+         */
+        val = 0x7f << 15;
     }
+
+    if (++rd_count <= 3000) {
+        fprintf(stderr, "[Carmine] R%u 0x%06x => 0x%08x\n", size,
+                (uint32_t)addr, val >> ((addr & 3) * 8));
+    }
+    if (current_cpu) {
+        /* one line per distinct (register, caller) to locate polling loops */
+        static uint32_t seen[64][2];
+        static int nseen;
+        CPUSH4State *env = cpu_env(current_cpu);
+        int i;
+        for (i = 0; i < nseen; i++) {
+            if (seen[i][0] == addr && seen[i][1] == env->pr) {
+                break;
+            }
+        }
+        if (i == nseen && nseen < 64) {
+            seen[nseen][0] = addr;
+            seen[nseen++][1] = env->pr;
+            fprintf(stderr, "[Carmine] R-site reg=0x%06x pr=%08x r0=%08x "
+                    "r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r8=%08x\n",
+                    (uint32_t)addr, (uint32_t)env->pr, (uint32_t)env->gregs[0],
+                    (uint32_t)env->gregs[1], (uint32_t)env->gregs[2],
+                    (uint32_t)env->gregs[3], (uint32_t)env->gregs[4],
+                    (uint32_t)env->gregs[5], (uint32_t)env->gregs[8]);
+        }
+    }
+    return val >> ((addr & 3) * 8);
 }
 
 static void carmine_reg_write(void *opaque, hwaddr addr,
                               uint64_t val, unsigned size)
 {
     CarmineState *s = opaque;
-    uint32_t idx = (addr & (CARMINE_REG_SIZE - 1)) >> 2;
+    uint32_t off = addr & (CARMINE_REG_SIZE - 1) & ~3u;
+    uint32_t shift = (addr & 3) * 8;
+    uint32_t mask = (size >= 4 ? 0xffffffffu : ((1u << (size * 8)) - 1)) << shift;
+    static int wr_count;
 
-    if (idx < ARRAY_SIZE(s->reg_store)) {
-        s->reg_store[idx] = val;
+    if (++wr_count <= 6000) {
+        fprintf(stderr, "[Carmine] W%u 0x%06x <= 0x%08x\n", size,
+                (uint32_t)addr, (uint32_t)val);
+    }
+    if (off == CARMINE_CTL_INT_STATUS) {
+        s->reg_store[off >> 2] &= ~(((uint32_t)val << shift) & mask);
+        carmine_update_irq(s);
+        return;
+    }
+    s->reg_store[off >> 2] = (s->reg_store[off >> 2] & ~mask) |
+                             (((uint32_t)val << shift) & mask);
+    if (off == CARMINE_CTL_INT_ENABLE) {
+        carmine_update_irq(s);
+    } else if (off == CARMINE_FIFO_DATA && size == 4) {
+        carmine_fifo_write(s, val);
+    }
+
+    if (off == CARMINE_DCTL_REG + 0x0c) {
+        /* RSV0_STATES: the DDR init command completes at once */
+        s->reg_store[off >> 2] &= ~0xfu;
     }
 }
 
 static const MemoryRegionOps carmine_reg_ops = {
     .read  = carmine_reg_read,
     .write = carmine_reg_write,
-    .valid.min_access_size = 4,
+    .valid.min_access_size = 1,
     .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
     .endianness = DEVICE_LITTLE_ENDIAN,
 };
 
 /* ------------------------------------------------------------------ */
-/*  Display update — push VRAM to the QEMU graphic console            */
+/*  Display update — compose the enabled layers of display 0           */
 /* ------------------------------------------------------------------ */
+
+/*
+ * Display 0 layer registers (offsets from CARMINE_DISP0_REG), following
+ * the Fujitsu MB8629x layout the Linux carminefb driver also uses:
+ *   mode   bit 31 direct colour, bits 23:16 stride in 64-byte units,
+ *          bits 11:0 height - 1
+ *   da     display start address in VRAM
+ *   em     extended mode: bits 31:30 colour depth, bit 0 window mode;
+ *          em + 4 window position (y << 16 | x), em + 8 size
+ *          ((h - 1) << 16 | w)
+ * DCM1 (0x100): bit 31 display enable, bit 16 + n layer n enable.
+ * 0x180: stacking order, one nibble per layer, lowest nibble on top.
+ */
+#define CARMINE_DISP_DCM1       0x100
+#define CARMINE_DISP_ORDER      0x180
+
+typedef struct {
+    uint16_t mode, da, em;
+} CarmineLayerRegs;
+
+static const CarmineLayerRegs carmine_layer_regs[8] = {
+    { 0x0020, 0x0028, 0x0110 }, { 0x0030, 0x0038, 0x0120 },
+    { 0x0040, 0x0048, 0x0130 }, { 0x0058, 0x0060, 0x0140 },
+    { 0x0070, 0x0078, 0x0150 }, { 0x0088, 0x0090, 0x0160 },
+    { 0x1900, 0x1908, 0x1918 }, { 0x1940, 0x1948, 0x1958 },
+};
+
+static uint32_t carmine_disp0(CarmineState *s, uint32_t off)
+{
+    return s->reg_store[(CARMINE_DISP0_REG + off) >> 2];
+}
+
+static void carmine_draw_layer(CarmineState *s, int n)
+{
+    const CarmineLayerRegs *lr = &carmine_layer_regs[n];
+    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+    uint32_t mode = carmine_disp0(s, lr->mode);
+    uint32_t em = carmine_disp0(s, lr->em);
+    uint32_t wp = carmine_disp0(s, lr->em + 4);
+    uint32_t ws = carmine_disp0(s, lr->em + 8);
+    uint32_t base = carmine_disp0(s, lr->da);
+    uint32_t stride = ((mode >> 16) & 0xff) * 64;
+    unsigned ec = em >> 30;
+    unsigned bpp = (ec == 1 || ec == 3) ? 4 : (ec == 2 || (mode >> 31)) ? 2 : 1;
+    int wx = 0, wy = 0, ww = CARMINE_WIDTH, wh = (mode & 0xfff) + 1;
+    int x, y;
+
+    if (em & 1) {
+        wx = wp & 0xffff;
+        wy = wp >> 16;
+        ww = ws & 0xffff;
+        wh = (ws >> 16) + 1;
+    }
+    if (!stride) {
+        stride = ww * bpp;
+    }
+    if (bpp == 1 || ww <= 0) {
+        return;     /* indexed colour is not modelled */
+    }
+    for (y = 0; y < wh && wy + y < CARMINE_HEIGHT; y++) {
+        uint64_t off = (uint64_t)base + (uint64_t)y * stride;
+        uint32_t *dst = s->shadow + (wy + y) * CARMINE_WIDTH;
+
+        if (off + (uint64_t)ww * bpp > CARMINE_VRAM_SIZE) {
+            break;
+        }
+        for (x = 0; x < ww && wx + x < CARMINE_WIDTH; x++) {
+            uint32_t p;
+
+            if (bpp == 4) {
+                /* 32-bit pixels are R:G:B:A from the top byte down */
+                uint32_t v = ldl_le_p(vram + off + x * 4);
+
+                p = v >> 8;
+                if (ec == 3) {
+                    uint32_t a = v & 0xff;
+                    uint32_t d = dst[wx + x];
+
+                    if (a == 0) {
+                        continue;
+                    }
+                    if (a != 0xff) {
+                        uint32_t rb = ((p & 0xff00ff) * a +
+                                       (d & 0xff00ff) * (255 - a)) / 255;
+                        uint32_t g = ((p & 0x00ff00) * a +
+                                      (d & 0x00ff00) * (255 - a)) / 255;
+                        p = (rb & 0xff00ff) | (g & 0x00ff00);
+                    }
+                }
+            } else {
+                uint32_t v = lduw_le_p(vram + off + x * 2);
+
+                if (ec == 2) {      /* RGB565 */
+                    p = ((v & 0xf800) << 8) | ((v & 0x07e0) << 5) |
+                        ((v & 0x001f) << 3);
+                } else {            /* ARGB1555 */
+                    p = ((v & 0x7c00) << 9) | ((v & 0x03e0) << 6) |
+                        ((v & 0x001f) << 3);
+                }
+            }
+            dst[wx + x] = 0xff000000 | p;
+        }
+    }
+}
+
+static void carmine_test_card(CarmineState *s)
+{
+    static const uint32_t bars[8] = {
+        0xFFFFFFFF, 0xFFFFFF00, 0xFF00FFFF, 0xFF00FF00,
+        0xFFFF00FF, 0xFFFF0000, 0xFF0000FF, 0xFF000000,
+    };
+
+    for (int y = 0; y < CARMINE_HEIGHT; y++) {
+        for (int x = 0; x < CARMINE_WIDTH; x++) {
+            s->shadow[y * CARMINE_WIDTH + x] =
+                y < 40 ? 0xFF1C69D4 :
+                y >= CARMINE_HEIGHT - 40 ? 0xFF333333 :
+                bars[x * 8 / CARMINE_WIDTH];
+        }
+    }
+}
 
 static bool carmine_display_update(void *opaque)
 {
     CarmineState *s = opaque;
-    static bool surface_set;
+    uint32_t dcm1 = carmine_disp0(s, CARMINE_DISP_DCM1);
+    uint32_t order = carmine_disp0(s, CARMINE_DISP_ORDER);
 
-    if (!surface_set) {
-        uint8_t *ptr = memory_region_get_ram_ptr(&s->vram);
+    if (!s->surface_set) {
         DisplaySurface *ds = qemu_create_displaysurface_from(
-            CARMINE_WIDTH, CARMINE_HEIGHT,
-            PIXMAN_a8r8g8b8,
-            CARMINE_STRIDE,
-            ptr);
+            CARMINE_WIDTH, CARMINE_HEIGHT, PIXMAN_x8r8g8b8,
+            CARMINE_STRIDE, (uint8_t *)s->shadow);
         qemu_console_set_surface(s->con, ds);
-        surface_set = true;
+        s->surface_set = true;
     }
 
-    /* Scan the dirty bitmap and push changed regions */
-    DirtyBitmapSnapshot *snap = memory_region_snapshot_and_clear_dirty(
-        &s->vram, 0, CARMINE_STRIDE * CARMINE_HEIGHT, DIRTY_MEMORY_VGA);
+    if (!(dcm1 & 0x80000000) || !(dcm1 & 0x00ff0000)) {
+        carmine_test_card(s);       /* display or all layers off */
+    } else {
+        int k;
 
-    int ys = -1, y;
-    for (y = 0; y < CARMINE_HEIGHT; y++) {
-        bool dirty = memory_region_snapshot_get_dirty(
-            &s->vram, snap, (uint64_t)y * CARMINE_STRIDE, CARMINE_STRIDE);
-        if (dirty && ys < 0) {
-            ys = y;
+        if (!order) {
+            order = 0x76543210;
         }
-        if (!dirty && ys >= 0) {
-            qemu_console_update(s->con, 0, ys, CARMINE_WIDTH, y - ys);
-            ys = -1;
+        memset(s->shadow, 0, CARMINE_STRIDE * CARMINE_HEIGHT);
+        for (k = 7; k >= 0; k--) {
+            int n = (order >> (k * 4)) & 7;
+
+            if (dcm1 & (0x10000u << n)) {
+                carmine_draw_layer(s, n);
+            }
         }
     }
-    if (ys >= 0) {
-        qemu_console_update(s->con, 0, ys, CARMINE_WIDTH, y - ys);
-    }
-
-    g_free(snap);
+    qemu_console_update(s->con, 0, 0, CARMINE_WIDTH, CARMINE_HEIGHT);
     return true;
 }
 
@@ -185,40 +426,86 @@ static void carmine_realize(PCIDevice *dev, Error **errp)
                            CARMINE_VRAM_SIZE, &error_fatal);
 
     pci_set_byte(&dev->config[PCI_REVISION_ID], 0x01);
-    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->regs);
-    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_MEM_PREFETCH, &s->vram);
+    pci_set_byte(&dev->config[PCI_INTERRUPT_PIN], 1);  /* INTA# */
+    s->reg_store = g_malloc0(CARMINE_REG_SIZE);
+    s->shadow = g_malloc0(CARMINE_STRIDE * CARMINE_HEIGHT);
+    pci_register_bar(dev, CARMINE_MEMORY_BAR, PCI_BASE_ADDRESS_SPACE_MEMORY,
+                     &s->vram);
+    pci_register_bar(dev, CARMINE_CONFIG_BAR, PCI_BASE_ADDRESS_SPACE_MEMORY,
+                     &s->regs);
 
     memory_region_set_log(&s->vram, true, DIRTY_MEMORY_VGA);
 
-    /* Paint a test card so the VNC display isn't just black */
-    uint32_t *fb = memory_region_get_ram_ptr(&s->vram);
-    for (int y = 0; y < CARMINE_HEIGHT; y++) {
-        for (int x = 0; x < CARMINE_WIDTH; x++) {
-            uint32_t pixel;
-            if (y < 40) {
-                /* Top bar: BMW blue */
-                pixel = 0xFF1C69D4;
-            } else if (y >= CARMINE_HEIGHT - 40) {
-                /* Bottom bar: dark grey */
-                pixel = 0xFF333333;
-            } else {
-                /* 8 vertical colour bars */
-                int bar = x * 8 / CARMINE_WIDTH;
-                static const uint32_t bars[8] = {
-                    0xFFFFFFFF, 0xFFFFFF00, 0xFF00FFFF, 0xFF00FF00,
-                    0xFFFF00FF, 0xFFFF0000, 0xFF0000FF, 0xFF000000,
-                };
-                pixel = bars[bar];
-            }
-            fb[y * CARMINE_WIDTH + x] = pixel;
-        }
-    }
+    timer_init_ns(&s->vsync_timer, QEMU_CLOCK_VIRTUAL, carmine_vsync, s);
+    timer_mod(&s->vsync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              NANOSECONDS_PER_SECOND / 60);
 }
 
 static void carmine_exit(PCIDevice *dev)
 {
     CarmineState *s = CARMINE(dev);
     qemu_graphic_console_close(s->con);
+}
+
+static void carmine_reset_exit(Object *obj, ResetType type)
+{
+    CarmineState *s = CARMINE(obj);
+    PCIDevice *d = &s->pci;
+
+    if (s->bar2_preset)
+        pci_default_write_config(d, PCI_BASE_ADDRESS_2, s->bar2_preset, 4);
+    if (s->bar3_preset)
+        pci_default_write_config(d, PCI_BASE_ADDRESS_3, s->bar3_preset, 4);
+    if (s->bar2_preset || s->bar3_preset)
+        pci_default_write_config(d, PCI_COMMAND,
+                                 PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER, 2);
+}
+
+static uint32_t carmine_config_read(PCIDevice *dev, uint32_t addr, int len)
+{
+    uint32_t val = pci_default_read_config(dev, addr, len);
+    static int cfg_rd_count;
+    if (++cfg_rd_count <= 200) {
+        fprintf(stderr, "[Carmine] cfg_rd: addr=0x%02x len=%d => 0x%08x\n",
+                addr, len, val);
+    }
+    return val;
+}
+
+static void carmine_config_write(PCIDevice *dev, uint32_t addr,
+                                  uint32_t val, int len)
+{
+    CarmineState *s = CARMINE(dev);
+
+    if (addr == PCI_BASE_ADDRESS_2 || addr == PCI_BASE_ADDRESS_3) {
+        uint32_t old_bar = pci_default_read_config(dev, addr, 4);
+        fprintf(stderr, "[Carmine] cfg_wr: addr=0x%02x val=0x%08x len=%d "
+                "old=0x%08x cmd=0x%04x\n",
+                addr, val, len, old_bar,
+                pci_default_read_config(dev, PCI_COMMAND, 2));
+    }
+
+    /* CIC firmware expects memory space always enabled */
+    if (addr == PCI_COMMAND) {
+        val |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+    }
+
+    if (len == 4 && val != 0xFFFFFFFF) {
+        if (s->bar2_preset && addr == PCI_BASE_ADDRESS_2) {
+            val = s->bar2_preset;
+        }
+        if (s->bar3_preset && addr == PCI_BASE_ADDRESS_3) {
+            val = s->bar3_preset;
+        }
+    }
+
+    pci_default_write_config(dev, addr, val, len);
+
+    if (addr == PCI_BASE_ADDRESS_2 || addr == PCI_BASE_ADDRESS_3) {
+        uint32_t new_bar = pci_default_read_config(dev, addr, 4);
+        fprintf(stderr, "[Carmine] cfg_wr done: addr=0x%02x => 0x%08x\n",
+                addr, new_bar);
+    }
 }
 
 static void carmine_class_init(ObjectClass *klass, const void *data)
@@ -229,9 +516,30 @@ static void carmine_class_init(ObjectClass *klass, const void *data)
     k->vendor_id = CARMINE_VENDOR_ID;
     k->device_id = CARMINE_DEVICE_ID;
     k->class_id  = PCI_CLASS_DISPLAY_OTHER;
+    k->subsystem_vendor_id = CARMINE_VENDOR_ID;  /* Fujitsu */
+    k->subsystem_id        = CARMINE_DEVICE_ID;  /* MB86297 */
     k->realize   = carmine_realize;
     k->exit      = carmine_exit;
+    k->config_read  = carmine_config_read;
+    k->config_write = carmine_config_write;
+
+    ResettableClass *rc = RESETTABLE_CLASS(klass);
+    rc->phases.exit = carmine_reset_exit;
     set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
+}
+
+/* The board wires INTA# itself (on the CIC it is not a PCIC INTx input) */
+void carmine_set_irq(PCIDevice *dev, qemu_irq irq)
+{
+    CARMINE(dev)->irq = irq;
+}
+
+/* Optional firmware-style BAR assignment (0 = leave to the PCI server) */
+void carmine_preset_bars(PCIDevice *dev, uint32_t bar2, uint32_t bar3)
+{
+    CarmineState *s = CARMINE(dev);
+    s->bar2_preset = bar2;
+    s->bar3_preset = bar3;
 }
 
 static const TypeInfo carmine_type_info = {

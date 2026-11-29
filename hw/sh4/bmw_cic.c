@@ -28,7 +28,9 @@
 #include "hw/sh4/sh7785.h"
 #include "hw/pci-host/sh7785_pcic.h"
 #include "hw/pci/pci.h"
+#include "hw/pci/pci_device.h"
 #include "hw/core/sysbus.h"
+#include "hw/core/irq.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "qemu/timer.h"
@@ -58,15 +60,24 @@ struct BMWCICMachineState {
 
     SuperHCPU *cpu;
     SH7785State *soc;
+    PCIDevice *carmine;
     uint32_t vector;
     bool kernel;
     MemoryRegion ram;
+    MemoryRegion null_page;
+    MemoryRegion irqmask, irqmask_a7;
+    uint32_t board_irqmask;
 };
+
+static MemoryRegion *cic_ram_ref;
+
+static int cic_reset_count;
 
 static void cic_cpu_reset(void *opaque)
 {
     BMWCICMachineState *s = opaque;
     CPUSH4State *env = &s->cpu->env;
+    fprintf(stderr, "[CIC] cic_cpu_reset called (#%d)\n", ++cic_reset_count);
 
     cpu_reset(CPU(s->cpu));
 
@@ -87,9 +98,27 @@ static void cic_cpu_reset(void *opaque)
                              .sz = 3, .c = 0, .ub = 0, .wt = 0 };
 
     env->pc = s->vector;
+
+    if (s->carmine) {
+        extern QEMUTimer cic_bar_timer;
+        timer_mod(&cic_bar_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1);
+    }
+
 }
 
-static MemoryRegion *cic_ram_ref;
+PCIDevice *cic_carmine_ref;
+QEMUTimer cic_bar_timer;
+
+static void cic_bar_check(void *opaque)
+{
+    PCIDevice *d = opaque;
+    fprintf(stderr, "[CIC] BAR check: BAR2=0x%08x BAR3=0x%08x CMD=0x%04x\n",
+            pci_get_long(d->config + PCI_BASE_ADDRESS_2),
+            pci_get_long(d->config + PCI_BASE_ADDRESS_3),
+            pci_get_word(d->config + PCI_COMMAND));
+}
+
 static SuperHCPU *cic_cpu_ref;
 static QEMUTimer cic_pc_sampler;
 static int cic_sample_count;
@@ -98,9 +127,103 @@ static void cic_pc_sample(void *opaque)
 {
     if (!cic_cpu_ref) return;
     cic_sample_count++;
+
+    if (cic_sample_count <= 15) {
+        fprintf(stderr, "[CIC] PC sample #%d: PC=0x%08x\n",
+                cic_sample_count, (uint32_t)cic_cpu_ref->env.pc);
+    }
+
+    /* Periodic BAR check every 5 seconds */
+    if (cic_carmine_ref && (cic_sample_count % 5 == 0) && cic_sample_count <= 120) {
+        PCIDevice *d = cic_carmine_ref;
+        fprintf(stderr, "[CIC] BAR@%ds: BAR2=0x%08x BAR3=0x%08x CMD=0x%04x\n",
+                cic_sample_count,
+                pci_get_long(d->config + PCI_BASE_ADDRESS_2),
+                pci_get_long(d->config + PCI_BASE_ADDRESS_3),
+                pci_get_word(d->config + PCI_COMMAND));
+    }
+
+    if (cic_sample_count == 5) {
+        CPUSH4State *env = &cic_cpu_ref->env;
+        fprintf(stderr, "[CIC] PASCR=0x%08x (SE=%d) MMUCR=0x%08x\n",
+                env->pascr, (env->pascr >> 31) & 1, env->mmucr);
+        fprintf(stderr, "[CIC] PMB entries after boot:\n");
+        for (int i = 0; i < 16; i++) {
+            if (env->pmb[i].v) {
+                fprintf(stderr, "  PMB[%d]: VPN=0x%02x PPN=0x%02x SZ=%d "
+                        "C=%d UB=%d WT=%d\n",
+                        i, env->pmb[i].vpn, env->pmb[i].ppn,
+                        env->pmb[i].sz, env->pmb[i].c,
+                        env->pmb[i].ub, env->pmb[i].wt);
+            }
+        }
+        if (cic_ram_ref) {
+            uint8_t *ram = memory_region_get_ram_ptr(cic_ram_ref);
+            if (ram) {
+                uint8_t *sp = ram + 0xa000;
+                fprintf(stderr, "[CIC] Syspage header (offset 0xa000, "
+                        "0x%x bytes):\n",
+                        (unsigned)(sp[0] | (sp[1] << 8)));
+                int hdr_sz = sp[0] | (sp[1] << 8);
+                if (hdr_sz > 256) hdr_sz = 256;
+                for (int i = 0; i < hdr_sz; i += 16) {
+                    fprintf(stderr, "  %04x:", i);
+                    for (int j = 0; j < 16 && i+j < hdr_sz; j++)
+                        fprintf(stderr, " %02x", sp[i + j]);
+                    fprintf(stderr, "\n");
+                }
+                /* Dump all entry_info pairs */
+                fprintf(stderr, "[CIC] Entry info table:\n");
+                for (int i = 8; i + 3 < hdr_sz; i += 4) {
+                    uint16_t eoff = sp[i] | (sp[i+1] << 8);
+                    uint16_t esz = sp[i+2] | (sp[i+3] << 8);
+                    if (eoff || esz)
+                        fprintf(stderr, "  hdr[0x%02x] => sp+0x%04x "
+                                "size=0x%04x\n", i, eoff, esz);
+                }
+                uint16_t total = sp[2] | (sp[3] << 8);
+                fprintf(stderr, "[CIC] Syspage total_size=0x%04x\n", total);
+                /* Dump the asinfo section — it's the one at hdr[0x0c]
+                 * (sp+0x02e0, 512 bytes) based on data analysis. */
+                {
+                    uint16_t as_off = sp[0x0c] | (sp[0x0d] << 8);
+                    uint16_t as_sz  = sp[0x0e] | (sp[0x0f] << 8);
+                    fprintf(stderr, "[CIC] Section at hdr[0x0c]: "
+                            "sp+0x%04x size=0x%04x\n", as_off, as_sz);
+                    /* Parse as 32-byte entries: u64 start, u64 end,
+                     * u16 owner, u16 name, u16 attr, u16 prio, u64 pad */
+                    for (unsigned e = 0; e + 31 < as_sz; e += 32) {
+                        uint8_t *p = sp + as_off + e;
+                        uint64_t s64 = p[0]|(p[1]<<8)|(p[2]<<16)|
+                                       ((uint64_t)p[3]<<24)|
+                                       ((uint64_t)p[4]<<32)|
+                                       ((uint64_t)p[5]<<40);
+                        uint64_t e64 = p[8]|(p[9]<<8)|(p[10]<<16)|
+                                       ((uint64_t)p[11]<<24)|
+                                       ((uint64_t)p[12]<<32)|
+                                       ((uint64_t)p[13]<<40);
+                        uint16_t own = p[16] | (p[17] << 8);
+                        uint16_t nam = p[18] | (p[19] << 8);
+                        uint16_t attr = p[20] | (p[21] << 8);
+                        fprintf(stderr, "  [%2u] 0x%09lx-0x%09lx "
+                                "own=%04x name=%04x attr=%04x",
+                                e / 32, (unsigned long)s64,
+                                (unsigned long)e64, own, nam, attr);
+                        /* raw hex of entry */
+                        fprintf(stderr, " |");
+                        for (int j = 0; j < 32; j++)
+                            fprintf(stderr, "%02x", p[j]);
+                        fprintf(stderr, "|\n");
+                    }
+                }
+            }
+        }
+    }
+
     timer_mod(&cic_pc_sampler,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000000LL);
 }
+
 
 static void cic_exit_dump(void)
 {
@@ -134,6 +257,42 @@ static void cic_exit_dump(void)
     fprintf(stderr, "=== END SYSPAGE ===\n");
 }
 
+static void cic_carmine_irq(void *opaque, int n, int level)
+{
+    BMWCICMachineState *s = opaque;
+
+    qemu_set_irq(sh7785_irl_input(s->soc), level ? 4 + 1 : 0);
+}
+
+/*
+ * Board interrupt mask register at 0xFD000018: the startup's IRL
+ * interrupt callouts set bit n to mask and clear it to unmask vector n.
+ */
+static uint64_t cic_irqmask_read(void *opaque, hwaddr addr, unsigned size)
+{
+    BMWCICMachineState *s = opaque;
+
+    return addr == 0x18 ? s->board_irqmask : 0;
+}
+
+static void cic_irqmask_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    BMWCICMachineState *s = opaque;
+
+    if (addr == 0x18) {
+        s->board_irqmask = val;
+    }
+}
+
+static const MemoryRegionOps cic_irqmask_ops = {
+    .read = cic_irqmask_read,
+    .write = cic_irqmask_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void cic_init(MachineState *machine)
 {
     BMWCICMachineState *s = BMW_CIC_MACHINE(machine);
@@ -148,6 +307,28 @@ static void cic_init(MachineState *machine)
     memory_region_init_ram(&s->ram, NULL, "bmw-cic.ram", CIC_RAM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, CIC_RAM_BASE, &s->ram);
+
+    /*
+     * 4 KiB scratch RAM at PA 0 — catches NULL-pointer accesses.
+     *
+     * When a user process has a corrupted stack pointer (r15 near
+     * zero), the QNX kernel's TLB-miss exception handler tries to
+     * access memory through r15 before switching to the kernel stack.
+     * Without physical memory at PA 0, this causes an infinite
+     * double-fault loop.  A small RAM region here lets the handler
+     * proceed and deliver SIGSEGV to the offending process.
+     */
+    memory_region_init_ram(&s->null_page, NULL, "bmw-cic.null-page",
+                           4096, &error_fatal);
+    memory_region_add_subregion(sysmem, 0, &s->null_page);
+
+    memory_region_init_io(&s->irqmask, NULL, &cic_irqmask_ops, s,
+                          "bmw-cic.irqmask", 0x20);
+    memory_region_add_subregion_overlap(sysmem, 0xfd000000, &s->irqmask, 10);
+    memory_region_init_alias(&s->irqmask_a7, NULL, "bmw-cic.irqmask-a7",
+                             &s->irqmask, 0, 0x20);
+    memory_region_add_subregion_overlap(sysmem, 0x1d000000,
+                                        &s->irqmask_a7, 10);
     cic_ram_ref = &s->ram;
     cic_cpu_ref = s->cpu;
     atexit(cic_exit_dump);
@@ -155,6 +336,7 @@ static void cic_init(MachineState *machine)
     timer_init_ns(&cic_pc_sampler, QEMU_CLOCK_VIRTUAL, cic_pc_sample, NULL);
     timer_mod(&cic_pc_sampler,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000000LL);
+
 
     /*
      * SH7785 SoC: INTC, SCIF0-5, TMU0-5, PCI host, on-chip RAM.
@@ -174,13 +356,56 @@ static void cic_init(MachineState *machine)
     sh7785_set_reg(s->soc, 0xffcc0004, 0xe0);  /* WDTCSR */
 
     /*
-     * Fujitsu Carmine GPU at PCI slot 0.  The real CIC boots io-display
-     * with devg-carmine targeting vid=0x10cf did=0x202b.  The stub
-     * provides a 32 MiB VRAM framebuffer viewable via -vnc :0.
+     * Fujitsu Carmine GPU at PCI slot 0.
+     *
+     * The PCI server hardcodes MBR2=0xC0000000 and allocates BAR0
+     * there — we can't redirect this.  Map both mem1 (P0, 256 MiB)
+     * and mem2 (P3, 512 MiB) so CPU accesses to either reach the
+     * PCI bus.  BAR2 (VRAM, 128 MiB) is preset at 0x18000000 (mem1).
      */
     {
-        PCIBus *pci_bus = PCI_HOST_BRIDGE(sh7785_pcic(s->soc))->bus;
-        pci_create_simple(pci_bus, PCI_DEVFN(0, 0), "carmine");
+        SH7785PCICState *pcic = sh7785_pcic(s->soc);
+        PCIBus *pci_bus = PCI_HOST_BRIDGE(pcic)->bus;
+
+        {
+            SysBusDevice *sb = SYS_BUS_DEVICE(pcic);
+            MemoryRegion *mem1 = sysbus_mmio_get_region(sb,
+                                                SH7785_PCIC_MMIO_MEM1);
+            memory_region_add_subregion(sysmem, 0x10000000, mem1);
+            /* mem2 at 0xC0000000 is already mapped by sh7785 SoC init */
+        }
+
+        sh7785_pcic_preset_windows(pcic,
+            0xFD000000, 0x00FC0000,  /* MBR0/MBMR0: 16 MiB at 0xFD000000 */
+            0xC0000000, 0x1FFC0000,  /* MBR2/MBMR2: 512 MiB at 0xC0000000 */
+            0xFE200000, 0x001C0000); /* IOBR/IOBMR: 2 MiB I/O */
+        pcic->mbr_preset[1]  = 0x10000000;
+        pcic->mbmr_preset[1] = 0x0FFC0000;  /* 256 MiB */
+        pcic->mbr[1]  = 0x10000000;
+        pcic->mbmr[1] = 0x0FFC0000;
+        s->carmine = pci_create_simple(pci_bus,
+                                       PCI_DEVFN(0, 0), "carmine");
+        cic_carmine_ref = s->carmine;
+
+        extern void carmine_preset_bars(PCIDevice *, uint32_t, uint32_t);
+        /*
+         * Firmware-style assignment: the QNX PCI server only allocates the
+         * first BAR itself and expects BAR2 (VRAM) and BAR3 (registers) to
+         * be set up already.  Both go in PCI memory window 2.
+         */
+        carmine_preset_bars(s->carmine, 0xC0000000, 0xC8000000);
+
+        /*
+         * The Carmine interrupt reaches the CPU as IRL3-0 code 4 (QNX
+         * vector 4, INTEVT 0x280), per "setirq -s 0 -f 0 -i 4" in
+         * pci-l6_B001.cfg and the startup interrupt callouts.
+         */
+        extern void carmine_set_irq(PCIDevice *, qemu_irq);
+        carmine_set_irq(s->carmine,
+                        qemu_allocate_irq(cic_carmine_irq, s, 0));
+
+        timer_init_ns(&cic_bar_timer, QEMU_CLOCK_VIRTUAL,
+                       cic_bar_check, s->carmine);
     }
 
     /*
@@ -189,16 +414,184 @@ static void cic_init(MachineState *machine)
      * address the IPL would place it and enter at startup_vaddr.
      */
     if (machine->kernel_filename) {
-        int size = load_image_targphys(machine->kernel_filename,
-                                       QNX_IMAGE_PADDR,
-                                       CIC_RAM_SIZE, NULL);
-        if (size < 0) {
+        int64_t fsize = get_image_size(machine->kernel_filename, NULL);
+        if (fsize < 0) {
+            error_report("could not stat QNX IFS '%s'",
+                         machine->kernel_filename);
+            exit(1);
+        }
+        uint8_t *buf = g_malloc(fsize);
+        if (load_image_size(machine->kernel_filename, buf, fsize) != fsize) {
             error_report("could not load QNX IFS '%s'",
                          machine->kernel_filename);
             exit(1);
         }
+
+        /*
+         * Patch the startup code's device memory range table:
+         * 1) Extend range 2: 0x10000000-0x1BFFFFFF → 0x10000000-0x1FFFFFFF
+         *    so BAR2 (128 MiB at 0x18000000) fits in P0 device memory.
+         * 2) Widen range 3: 0x1F000000-0x1FFFFFFF → 0xC0000000-0xDFFFFFFF
+         *    so BAR0 (2 MiB, PCI server allocates at 0xC0000000) has
+         *    P3 device memory for mmap_device_memory.
+         *
+         * NOTE: In the IFS, the range table stores range 3 as
+         * (end, start) — 0x1FFFFFFF then 0x1F000000.
+         */
+        {
+            uint8_t pat[] = { 0x00,0x00,0x00,0x10,  /* start: 0x10000000 */
+                              0xFF,0xFF,0xFF,0x1B }; /* end: 0x1BFFFFFF */
+            uint8_t *p = memmem(buf, fsize, pat, sizeof(pat));
+            if (p) {
+                p[7] = 0x1F;  /* end: 0x1BFFFFFF → 0x1FFFFFFF */
+                fprintf(stderr, "[CIC] Patched IFS: P0 device memory "
+                        "extended to 0x1FFFFFFF\n");
+            } else {
+                fprintf(stderr, "[CIC] WARNING: P0 device memory pattern "
+                        "not found\n");
+            }
+        }
+        {
+            uint8_t pat[] = { 0xFF,0xFF,0xFF,0x1F,  /* end: 0x1FFFFFFF */
+                              0x00,0x00,0x00,0x1F }; /* start: 0x1F000000 */
+            uint8_t *p = memmem(buf, fsize, pat, sizeof(pat));
+            if (p) {
+                p[3] = 0xDF;   /* end:   0x1FFFFFFF → 0xDFFFFFFF */
+                p[7] = 0xC0;   /* start: 0x1F000000 → 0xC0000000 */
+                fprintf(stderr, "[CIC] Patched IFS: P3 device memory "
+                        "0xC0000000-0xDFFFFFFF\n");
+            } else {
+                fprintf(stderr, "[CIC] WARNING: P3 device memory pattern "
+                        "not found\n");
+            }
+        }
+
+        /*
+         * NOTE: imagefs directory offsets are relative to the image
+         * header at file offset 0xd108, not to the start of the file.
+         * The config files in the IFS are intact; do not patch them.
+         */
+
+        /*
+         * Disable pci-sh7785's dlopen("pci-sh7785.so") by NUL-ing out the
+         * target filename.  The .so normally lives on the EFS partition which
+         * we don't emulate.  When dlopen fails (returns NULL), the PCI server
+         * falls back to its built-in PCIC code instead of trying to call the
+         * missing pci_entry symbol from the .so (which would crash).
+         */
+        {
+            const char target[] = "pci-sh7785.so";
+            uint8_t *p = memmem(buf, fsize, target, sizeof(target));
+            if (p) {
+                p[0] = '\0';
+                fprintf(stderr, "[CIC] Patched IFS: disabled pci-sh7785.so "
+                        "dlopen (force built-in PCIC)\n");
+            }
+        }
+
+        /*
+         * Rewrite the tail of the boot script (proc/boot/.script).
+         * Entries 7..11 of the image (srv-starter placeholder, sh and
+         * three unused debug entries, 1896 bytes at CIC_SCRIPT_TAIL)
+         * are replaced by the display chain followed by the shell.
+         *
+         * Entry layout (sys/image.h): size_lo, size_hi, type, spare.
+         *   type 0 external: cpu, flags, extsched[2], policy, priority,
+         *                    argc, envc, then path\0 argv..\0 env..\0
+         *   type 1 waitfor:  checks_lo, checks_hi (100 ms each), path\0
+         *   type 4 symlink:  target\0 linkname\0
+         */
+        {
+#define CIC_SCRIPT_TAIL 0x826c4
+#define CIC_SCRIPT_TAIL_SIZE 1896
+#define CIC_SH_ENTRY_SIZE 368
+            static const uint8_t pat[] = {
+                0x94, 0x01, 0x03, 0x00, '[','s','r','v','-','s','t','a'
+            };
+            uint8_t *p = buf + CIC_SCRIPT_TAIL;
+            if (fsize > CIC_SCRIPT_TAIL + CIC_SCRIPT_TAIL_SIZE &&
+                !memcmp(p, pat, sizeof(pat)) &&
+                p[404] == (CIC_SH_ENTRY_SIZE & 0xff) && p[404 + 2] == 0) {
+                uint8_t sh_entry[CIC_SH_ENTRY_SIZE];
+                uint8_t *w = p;
+                uint8_t *e;
+                size_t n;
+
+                memcpy(sh_entry, p + 404, sizeof(sh_entry));
+                memset(p, 0, CIC_SCRIPT_TAIL_SIZE);
+
+#define ENT_BEGIN(type) do { e = w; e[2] = (type); n = 4; } while (0)
+#define ENT_EXT(flags, prio, argc, envc) do { ENT_BEGIN(0); \
+        e[5] = (flags); e[8] = 2; e[9] = (prio); \
+        e[10] = (argc); e[11] = (envc); n = 12; } while (0)
+#define S(s) do { memcpy(e + n, s, sizeof(s)); n += sizeof(s); } while (0)
+#define ENT_END() do { n = (n + 3) & ~3; e[0] = n & 0xff; \
+        e[1] = n >> 8; w += n; } while (0)
+#define ENT_WAITFOR(path, checks) do { ENT_BEGIN(1); e[4] = (checks); \
+        n = 6; S(path); ENT_END(); } while (0)
+#define CIC_ENV \
+        S("PATH=/proc/boot:/bin:/sbin:/usr/sbin:/usr/bin"); \
+        S("LD_LIBRARY_PATH=/proc/boot:/lib:/lib/dll:/usr/lib")
+
+                ENT_EXT(0x04, 10, 5, 2);
+                S("/usr/bin/pci-sh7785"); S("pci-sh7785");
+                S("-c"); S("/proc/boot/pci-l6_B001.cfg");
+                S("-w"); S("50");
+                CIC_ENV;
+                ENT_END();
+
+                ENT_WAITFOR("/dev/pci", 100);
+
+                ENT_EXT(0x04, 10, 4, 2);
+                S("/sbin/io-display"); S("io-display");
+                S("-dvid=0x10cf,did=0x202b");
+                S("-c"); S("/etc/system/config/display_narrow.conf");
+                CIC_ENV;
+                ENT_END();
+
+                ENT_WAITFOR("/dev/io-display", 100);
+
+                /* layermanager.cfg wants /etc/splash.png */
+                ENT_BEGIN(4);
+                S("/etc/splash_narrow.png"); S("/etc/splash.png");
+                ENT_END();
+
+                /*
+                 * Image executables are run-once (IFS_INO_RUNONCE_ELF):
+                 * set CIC_NO_LAYERMANAGER=1 to start it by hand instead.
+                 */
+                if (!getenv("CIC_NO_LAYERMANAGER")) {
+                    ENT_EXT(0x24, 11, 3, 2);
+                    S("/usr/bin/layermanager"); S("layermanager");
+                    S("-c"); S("/etc/layermanager.cfg");
+                    CIC_ENV;
+                    ENT_END();
+                }
+
+                memcpy(w, sh_entry, sizeof(sh_entry));
+                w += sizeof(sh_entry);
+
+                /* pad the rest with one empty display-msg entry */
+                n = CIC_SCRIPT_TAIL_SIZE - (w - p);
+                w[0] = n & 0xff; w[1] = n >> 8; w[2] = 3;
+                fprintf(stderr, "[CIC] Patched IFS: boot script tail "
+                        "rewritten (%zu bytes pad)\n", n);
+#undef ENT_BEGIN
+#undef ENT_EXT
+#undef S
+#undef ENT_END
+#undef ENT_WAITFOR
+#undef CIC_ENV
+            } else {
+                fprintf(stderr, "[CIC] WARNING: boot script tail not "
+                        "recognised, not patched\n");
+            }
+        }
+
+        rom_add_blob_fixed("qnx-ifs", buf, fsize, QNX_IMAGE_PADDR);
+        g_free(buf);
+
         s->kernel = true;
-        /* P1 address — startup-sh7785 runs cached */
         s->vector = QNX_STARTUP_VADDR;
     }
 }
