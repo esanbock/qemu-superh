@@ -39,4 +39,7 @@ SH7785PCICState *sh7785_pcic(SH7785State *s);
 /* External interrupt pins IRQ0..7 (level, active while 1). */
 qemu_irq sh7785_irq_pin(SH7785State *s, int n);
 
+/* IRL3-0 level-encoded input: level 0 = idle, n + 1 = code n (0..14). */
+qemu_irq sh7785_irl_input(SH7785State *s);
+
 #endif

@@ -69,6 +69,7 @@ struct SH7785IntcState {
 
     bool onchip_level[SH7785_NR_ONCHIP];
     bool irq_level[SH7785_NR_IRQ_PINS];
+    uint8_t irl_code;   /* IRL3-0 level-encoded request, 15 = none */
 };
 
 /* Called by the CPU: INTEVT code of the interrupt to take, or -1. */

@@ -36,9 +36,25 @@ struct SH7785PCICState {
     uint32_t cr, lsr[2], lar[2], ir, imr, aint, aintm, par, pint, pintm;
     uint32_t mbr[3], mbmr[3], iobr, iobmr, cscr[2], csar[2];
     uint32_t mbar0_preset;      /* PCIMBAR0 as boot firmware leaves it */
+    /* Outbound window presets — restored on reset, like firmware config */
+    uint32_t mbr_preset[3], mbmr_preset[3];
+    uint32_t iobr_preset, iobmr_preset;
+    /* Target (inbound/DMA) window presets — set by IPL */
+    uint32_t lsr_preset[2], lar_preset[2];
 };
 
 /* What boot firmware (U-Boot) leaves in PCIMBAR0 for an identity window */
 void sh7785_pcic_preset_target(SH7785PCICState *s, uint32_t mbar0);
+
+/* Preset target (inbound/DMA) windows as the IPL would configure them */
+void sh7785_pcic_preset_target_windows(SH7785PCICState *s,
+                                       uint32_t lsr0, uint32_t lar0,
+                                       uint32_t lsr1, uint32_t lar1);
+
+/* Preset PCI memory/IO windows as the IPL would configure them */
+void sh7785_pcic_preset_windows(SH7785PCICState *s,
+                                uint32_t mbr0, uint32_t mbmr0,
+                                uint32_t mbr2, uint32_t mbmr2,
+                                uint32_t iobr, uint32_t iobmr);
 
 #endif

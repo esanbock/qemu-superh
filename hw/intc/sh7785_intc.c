@@ -178,6 +178,22 @@ static int sh7785_intc_best(SH7785IntcState *s, int *level)
             best_ext = true;
         }
     }
+    /*
+     * IRL3-0 level-encoded request (ICR0.IRLM0 = 0): code n is level
+     * 15 - n, INTEVT H'200 + H'20 * n.  INTMSK1 bit 31 masks the group,
+     * INTMSK2 bit 31 - n the individual level (10.3.5, 10.3.6).
+     */
+    if (!(s->icr0 & 0x00800000) && s->irl_code < 15 &&
+        !(s->intmsk1 & 0x80000000) &&
+        !(s->intmsk2 & (1u << (31 - s->irl_code)))) {
+        int l = 15 - s->irl_code;
+
+        if (l > best_level) {
+            best = 0x200 + 0x20 * s->irl_code;
+            best_level = l;
+            best_ext = true;
+        }
+    }
     for (i = 0; i < SH7785_NR_ONCHIP; i++) {
         int p5, l;
 
@@ -205,11 +221,22 @@ static int sh7785_intc_best(SH7785IntcState *s, int *level)
 static void sh7785_intc_update(SH7785IntcState *s)
 {
     int level;
+    int best;
 
     if (!s->cpu) {
         return;
     }
-    if (sh7785_intc_best(s, &level) >= 0) {
+    best = sh7785_intc_best(s, &level);
+    if (best >= 0) {
+        if (best == 0x720 || best == 0x760) {
+            static int scif0_update;
+            if (++scif0_update <= 10)
+                fprintf(stderr, "[INTC] update: best=0x%03x level=%d "
+                        "cpu_int=%d (#%d)\n",
+                        best, level,
+                        s->cpu->interrupt_request & CPU_INTERRUPT_HARD,
+                        scif0_update);
+        }
         cpu_interrupt(s->cpu, CPU_INTERRUPT_HARD);
     } else {
         cpu_reset_interrupt(s->cpu, CPU_INTERRUPT_HARD);
@@ -225,7 +252,19 @@ int sh7785_intc_get_vector(void *opaque, int imask)
     if (ev < 0 || level <= imask) {
         return -1;
     }
-    /* CIC debug: INTC-RATE trace disabled for performance */
+    {
+        static int gv_count, scif_count;
+        gv_count++;
+        if (ev >= 0x700 && ev <= 0x7e0) {
+            if (++scif_count <= 20)
+                fprintf(stderr, "[INTC] get_vector: SCIF ev=0x%03x level=%d "
+                        "imask=%d (gv#%d scif#%d)\n",
+                        ev, level, imask, gv_count, scif_count);
+        } else if (gv_count <= 5) {
+            fprintf(stderr, "[INTC] get_vector: ev=0x%03x level=%d "
+                    "imask=%d (#%d)\n", ev, level, imask, gv_count);
+        }
+    }
     return ev;
 }
 
@@ -233,8 +272,14 @@ static void sh7785_intc_onchip_set(void *opaque, int n, int level)
 {
     SH7785IntcState *s = opaque;
 
-    /* CIC debug: SCIF interrupt trace disabled for performance */
-    if (0) {
+    if (n >= SH7785_IRQ_ERI0 && n <= SH7785_IRQ_TXI0 && level) {
+        static int scif0_irq_count;
+        if (++scif0_irq_count <= 10)
+            fprintf(stderr, "[INTC] SCIF0 irq %d level=%d pri=%d "
+                    "enabled=%d (#%d)\n",
+                    n - SH7785_IRQ_ERI0, level,
+                    onchip_prio5(s, n), onchip_enabled(s, n),
+                    scif0_irq_count);
     }
     s->onchip_level[n] = level;
     sh7785_intc_update(s);
@@ -251,6 +296,15 @@ static void sh7785_intc_irq_set(void *opaque, int n, int level)
     } else {
         s->intreq &= ~(1u << (31 - n));
     }
+    sh7785_intc_update(s);
+}
+
+/* "irl" input: 0 = no request, n + 1 = IRL3-0 code n (0..14) */
+static void sh7785_intc_irl_set(void *opaque, int n, int level)
+{
+    SH7785IntcState *s = opaque;
+
+    s->irl_code = (level >= 1 && level <= 15) ? level - 1 : 15;
     sh7785_intc_update(s);
 }
 
@@ -279,6 +333,10 @@ static uint64_t sh7785_intc_read(void *opaque, hwaddr addr, unsigned size)
     case INTPRI:
         return s->intpri;
     case INTREQ:
+        /* in IRL mode bits 31:28 show the (active-low) IRL3-0 pins */
+        if (!(s->icr0 & 0x00800000) && s->irl_code < 15) {
+            return s->intreq | ((uint32_t)(~s->irl_code & 0xf) << 28);
+        }
         return s->intreq;
     case INTMSK0:
         return s->intmsk0;
@@ -302,12 +360,8 @@ static void sh7785_intc_write(void *opaque, hwaddr addr, uint64_t val,
     switch (addr) {
     case ICR0:
         /* IRLM0/IRLM1 = 1 select IRQ mode for IRQ3-0 / IRQ7-4 (10.3.1) */
-        if ((val & 0x00c00000) != 0x00c00000) {
-            qemu_log_mask(LOG_UNIMP, "sh7785-intc: IRL mode (ICR0.IRLMn = 0)"
-                          " not modelled\n");
-        }
         s->icr0 = val;
-        return;
+        break;
     case ICR1:
         if (val & 0xffff0000) {
             qemu_log_mask(LOG_UNIMP, "sh7785-intc: edge-sensed IRQ not "
@@ -472,6 +526,7 @@ static void sh7785_intc_reset_hold(Object *obj, ResetType type)
     memset(s->int2pri, 0, sizeof(s->int2pri));
     s->int2mskr = 0xffffffff;  /* reserved bits 31:29 read as 1 */
     s->int2gpic = 0;
+    s->irl_code = 15;
     sh7785_intc_update(s);
 }
 
@@ -493,6 +548,7 @@ static void sh7785_intc_init(Object *obj)
                             SH7785_NR_ONCHIP);
     qdev_init_gpio_in_named(DEVICE(obj), sh7785_intc_irq_set, "irq",
                             SH7785_NR_IRQ_PINS);
+    qdev_init_gpio_in_named(DEVICE(obj), sh7785_intc_irl_set, "irl", 1);
 }
 
 static const Property sh7785_intc_properties[] = {

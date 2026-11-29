@@ -45,8 +45,23 @@ typedef struct {
 
 #include "sh7785_regs.h"
 
+/*
+ * DMAC (section 14): two units of six channels at H'FC80 8000 and
+ * H'FCC0 8000.  A transfer runs to completion as soon as the channel
+ * is enabled, whatever the request source.
+ */
+typedef struct SH7785Dmac {
+    MemoryRegion mr, mr_a7;
+    int unit;
+    uint32_t sar[6], dar[6], tcr[6], chcr[6];
+    uint32_t dmaor;
+    uint32_t misc[0x1100 / 4];  /* SARB/DARB/TCRB, DMARS: plain storage */
+    qemu_irq irq[6];
+} SH7785Dmac;
+
 struct SH7785State {
     SuperHCPU *cpu;
+    SH7785Dmac dmac[2];
     MemoryRegion ccn, ccn_a7;
     MemoryRegion mmct;
     MemoryRegion regfile, regfile_a7;
@@ -387,6 +402,156 @@ static const MemoryRegionOps sh7785_regfile_ops = {
     .valid.max_access_size = 4,
 };
 
+static void sh7785_alias(MemoryRegion *sysmem, MemoryRegion *alias,
+                         const char *name, MemoryRegion *mr, hwaddr p4,
+                         int prio);
+
+#define DMAC_CHCR_DE    (1u << 0)
+#define DMAC_CHCR_TE    (1u << 1)
+#define DMAC_CHCR_IE    (1u << 2)
+#define DMAC_DMAOR_DME  (1u << 0)
+
+static int sh7785_dmac_chan(hwaddr addr)
+{
+    switch (addr & ~0xf) {
+    case 0x20: return 0;
+    case 0x30: return 1;
+    case 0x40: return 2;
+    case 0x50: return 3;
+    case 0x70: return 4;
+    case 0x80: return 5;
+    }
+    return -1;
+}
+
+static void sh7785_dmac_update_irq(SH7785Dmac *d, int ch)
+{
+    qemu_set_irq(d->irq[ch], (d->chcr[ch] & DMAC_CHCR_TE) &&
+                             (d->chcr[ch] & DMAC_CHCR_IE));
+}
+
+static void sh7785_dmac_run(SH7785Dmac *d, int ch)
+{
+    static const uint8_t unit_size[8] = { 1, 2, 4, 16, 32, 4, 4, 4 };
+    uint32_t chcr = d->chcr[ch];
+    unsigned size, sm, dm;
+    uint32_t count, sar, dar, i;
+    uint8_t buf[32];
+    static int nlog;
+
+    if (!(d->dmaor & DMAC_DMAOR_DME) || (d->dmaor & 6) ||
+        !(chcr & DMAC_CHCR_DE) || (chcr & DMAC_CHCR_TE)) {
+        return;
+    }
+    size = unit_size[(((chcr >> 20) & 1) << 2) | ((chcr >> 3) & 3)];
+    sm = (chcr >> 12) & 3;
+    dm = (chcr >> 14) & 3;
+    count = d->tcr[ch] ? d->tcr[ch] : 0x1000000;
+    sar = d->sar[ch];
+    dar = d->dar[ch];
+    if (++nlog <= 60) {
+        fprintf(stderr, "[DMAC] ch%d sar=0x%08x dar=0x%08x count=%u x %u "
+                "chcr=0x%08x (#%d)\n", d->unit * 6 + ch, sar, dar, count,
+                size, chcr, nlog);
+    }
+    for (i = 0; i < count; i++) {
+        address_space_read(&address_space_memory, sar,
+                           MEMTXATTRS_UNSPECIFIED, buf, size);
+        address_space_write(&address_space_memory, dar,
+                            MEMTXATTRS_UNSPECIFIED, buf, size);
+        sar += sm == 1 ? size : sm == 2 ? -size : 0;
+        dar += dm == 1 ? size : dm == 2 ? -size : 0;
+    }
+    d->sar[ch] = sar;
+    d->dar[ch] = dar;
+    d->tcr[ch] = 0;
+    d->chcr[ch] |= DMAC_CHCR_TE;
+    sh7785_dmac_update_irq(d, ch);
+}
+
+static uint64_t sh7785_dmac_read(void *opaque, hwaddr addr, unsigned size)
+{
+    SH7785Dmac *d = opaque;
+    int ch = sh7785_dmac_chan(addr);
+    uint32_t val;
+
+    if (ch >= 0) {
+        switch (addr & 0xc) {
+        case 0x0: val = d->sar[ch]; break;
+        case 0x4: val = d->dar[ch]; break;
+        case 0x8: val = d->tcr[ch]; break;
+        default:  val = d->chcr[ch]; break;
+        }
+    } else if ((addr & ~3) == 0x60) {
+        val = d->dmaor;
+    } else {
+        val = d->misc[addr >> 2];
+    }
+    return (val >> ((addr & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void sh7785_dmac_write(void *opaque, hwaddr addr, uint64_t val,
+                              unsigned size)
+{
+    SH7785Dmac *d = opaque;
+    int ch = sh7785_dmac_chan(addr);
+    unsigned shift = (addr & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(shift, size * 8);
+    uint32_t *reg, old;
+
+    if (ch >= 0) {
+        switch (addr & 0xc) {
+        case 0x0: reg = &d->sar[ch]; break;
+        case 0x4: reg = &d->dar[ch]; break;
+        case 0x8: reg = &d->tcr[ch]; break;
+        default:  reg = &d->chcr[ch]; break;
+        }
+    } else if ((addr & ~3) == 0x60) {
+        reg = &d->dmaor;
+    } else {
+        reg = &d->misc[addr >> 2];
+    }
+    old = *reg;
+    *reg = (old & ~mask) | ((val << shift) & mask);
+    if (ch >= 0 && (addr & 0xc) == 0xc) {
+        /* TE is only cleared by software, never set */
+        if (!(old & DMAC_CHCR_TE)) {
+            *reg &= ~DMAC_CHCR_TE;
+        }
+        sh7785_dmac_update_irq(d, ch);
+        sh7785_dmac_run(d, ch);
+    } else if (reg == &d->dmaor) {
+        for (ch = 0; ch < 6; ch++) {
+            sh7785_dmac_run(d, ch);
+        }
+    }
+}
+
+static const MemoryRegionOps sh7785_dmac_ops = {
+    .read = sh7785_dmac_read,
+    .write = sh7785_dmac_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+static void sh7785_dmac_init(SH7785State *s, MemoryRegion *sysmem, int unit,
+                             hwaddr base, int first_irq)
+{
+    SH7785Dmac *d = &s->dmac[unit];
+    DeviceState *intc = DEVICE(s->intc);
+
+    d->unit = unit;
+    for (int ch = 0; ch < 6; ch++) {
+        d->irq[ch] = qdev_get_gpio_in_named(intc, "onchip", first_irq + ch);
+    }
+    memory_region_init_io(&d->mr, NULL, &sh7785_dmac_ops, d, "sh7785-dmac",
+                          0x1100);
+    sh7785_alias(sysmem, &d->mr_a7, "sh7785-dmac-a7", &d->mr, base, 2);
+}
+
 /*
  * State after a power-on or manual reset with the mode pins selecting
  * 32-bit boot (7.9.1 of the SH-4A software manual, PPN from 7.9.1 of the
@@ -630,6 +795,9 @@ SH7785State *sh7785_init(SuperHCPU *cpu, MemoryRegion *sysmem,
                 qdev_get_gpio_in_named(intc, "onchip", SH7785_IRQ_TUNI5),
                 NULL);
 
+    sh7785_dmac_init(s, sysmem, 0, 0xfc808000, SH7785_IRQ_DMINT0);
+    sh7785_dmac_init(s, sysmem, 1, 0xfcc08000, SH7785_IRQ_DMINT6);
+
     for (i = 0; i < 6; i++) {
         sh7785_scif_init(s, sysmem, i);
     }
@@ -645,4 +813,9 @@ SH7785PCICState *sh7785_pcic(SH7785State *s)
 qemu_irq sh7785_irq_pin(SH7785State *s, int n)
 {
     return qdev_get_gpio_in_named(DEVICE(s->intc), "irq", n);
+}
+
+qemu_irq sh7785_irl_input(SH7785State *s)
+{
+    return qdev_get_gpio_in_named(DEVICE(s->intc), "irl", 0);
 }

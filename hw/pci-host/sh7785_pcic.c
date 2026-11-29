@@ -79,7 +79,7 @@ static const struct {
     uint32_t base, size, mid;
 } pcic_mem[3] = {
     { 0xfd000000, 16 * MiB,  0x00fc0000 },
-    { 0x10000000, 64 * MiB,  0x03fc0000 },
+    { 0x10000000, 256 * MiB, 0x0ffc0000 },
     { 0xc0000000, 512 * MiB, 0x1ffc0000 },
 };
 
@@ -167,8 +167,11 @@ static uint32_t pcic_reg_read32(SH7785PCICState *s, unsigned off)
     PCIHostState *phb = PCI_HOST_BRIDGE(s);
 
     if (off < 0x100) {
-        return pci_get_long(s->config + off);
+        uint32_t v = pci_get_long(s->config + off);
+        fprintf(stderr, "[PCIC-REG] cfg[0x%02x] => 0x%08x\n", off, v);
+        return v;
     }
+    fprintf(stderr, "[PCIC-REG] read off=0x%03x\n", off);
     switch (off) {
     case PCICR:     return s->cr;
     case PCILSR0:   return s->lsr[0];
@@ -182,17 +185,60 @@ static uint32_t pcic_reg_read32(SH7785PCICState *s, unsigned off)
     case PCIBMIR:   return 0;
     case PCIAINT:   return s->aint;
     case PCIAINTM:  return s->aintm;
-    case PCIPAR:    return s->par;
+    case PCIPAR:
+        {
+            static int par_read_count;
+            static uint32_t last_par;
+            static int same_count;
+            ++par_read_count;
+            if (par_read_count <= 100) {
+                fprintf(stderr, "[PCIC] PCIPAR read => 0x%08x (#%d)\n",
+                        s->par, par_read_count);
+            }
+            if (s->par == last_par) {
+                same_count++;
+                if (same_count == 50 || same_count == 200 || same_count == 1000) {
+                    fprintf(stderr, "[PCIC] PCIPAR poll loop: val=0x%08x "
+                            "count=%d total=%d\n",
+                            s->par, same_count, par_read_count);
+                }
+            } else {
+                if (same_count > 5) {
+                    fprintf(stderr, "[PCIC] PCIPAR changed from 0x%08x "
+                            "(after %d same reads) to 0x%08x\n",
+                            last_par, same_count, s->par);
+                }
+                last_par = s->par;
+                same_count = 0;
+            }
+        }
+        return s->par;
     case PCIPINT:   return s->pint;
     case PCIPINTM:  return s->pintm;
-    case PCIMBR0:   return s->mbr[0];
-    case PCIMBMR0:  return s->mbmr[0];
-    case PCIMBR1:   return s->mbr[1];
-    case PCIMBMR1:  return s->mbmr[1];
-    case PCIMBR2:   return s->mbr[2];
-    case PCIMBMR2:  return s->mbmr[2];
-    case PCIIOBR:   return s->iobr;
-    case PCIIOBMR:  return s->iobmr;
+    case PCIMBR0:
+        fprintf(stderr, "[PCIC] MBR0 read: 0x%08x\n", s->mbr[0]);
+        return s->mbr[0];
+    case PCIMBMR0:
+        fprintf(stderr, "[PCIC] MBMR0 read: 0x%08x\n", s->mbmr[0]);
+        return s->mbmr[0];
+    case PCIMBR1:
+        fprintf(stderr, "[PCIC] MBR1 read: 0x%08x\n", s->mbr[1]);
+        return s->mbr[1];
+    case PCIMBMR1:
+        fprintf(stderr, "[PCIC] MBMR1 read: 0x%08x\n", s->mbmr[1]);
+        return s->mbmr[1];
+    case PCIMBR2:
+        fprintf(stderr, "[PCIC] MBR2 read: 0x%08x\n", s->mbr[2]);
+        return s->mbr[2];
+    case PCIMBMR2:
+        fprintf(stderr, "[PCIC] MBMR2 read: 0x%08x\n", s->mbmr[2]);
+        return s->mbmr[2];
+    case PCIIOBR:
+        fprintf(stderr, "[PCIC] IOBR read: 0x%08x\n", s->iobr);
+        return s->iobr;
+    case PCIIOBMR:
+        fprintf(stderr, "[PCIC] IOBMR read: 0x%08x\n", s->iobmr);
+        return s->iobmr;
     case PCICSCR0:  return s->cscr[0];
     case PCICSCR1:  return s->cscr[1];
     case PCICSAR0:  return s->csar[0];
@@ -249,15 +295,27 @@ static void pcic_reg_write32(SH7785PCICState *s, unsigned off, uint32_t val,
     case PCIIMR:    s->imr = val; break;
     case PCIAINT:   s->aint &= ~(val & lanes); break;
     case PCIAINTM:  s->aintm = val; break;
-    case PCIPAR:    s->par = val; break;
+    case PCIPAR:
+        {
+            static int par_write_count;
+            if (++par_write_count <= 100) {
+                fprintf(stderr, "[PCIC] PCIPAR write 0x%08x (#%d)\n",
+                        val, par_write_count);
+            }
+        }
+        s->par = val; break;
     case PCIPINT:   s->pint &= ~(val & lanes); break;
     case PCIPINTM:  s->pintm = val; break;
-    case PCIMBR0:   s->mbr[0] = val & 0xfffc0000; break;
-    case PCIMBMR0:  s->mbmr[0] = val & 0x00fc0000; break;
+    case PCIMBR0:   s->mbr[0] = val & 0xfffc0000;
+        fprintf(stderr, "[PCIC] MBR0 written: 0x%08x\n", s->mbr[0]); break;
+    case PCIMBMR0:  s->mbmr[0] = val & 0x00fc0000;
+        fprintf(stderr, "[PCIC] MBMR0 written: 0x%08x\n", s->mbmr[0]); break;
     case PCIMBR1:   s->mbr[1] = val & 0xfffc0000; break;
     case PCIMBMR1:  s->mbmr[1] = val & 0x03fc0000; break;
-    case PCIMBR2:   s->mbr[2] = val & 0xfffc0000; break;
-    case PCIMBMR2:  s->mbmr[2] = val & 0x1ffc0000; break;
+    case PCIMBR2:   s->mbr[2] = val & 0xfffc0000;
+        fprintf(stderr, "[PCIC] MBR2 written: 0x%08x\n", s->mbr[2]); break;
+    case PCIMBMR2:  s->mbmr[2] = val & 0x1ffc0000;
+        fprintf(stderr, "[PCIC] MBMR2 written: 0x%08x\n", s->mbmr[2]); break;
     case PCIIOBR:   s->iobr = val & 0xfffc0000; break;
     case PCIIOBMR:  s->iobmr = val & 0x001c0000; break;
     case PCICSCR0:  s->cscr[0] = val; break;
@@ -277,11 +335,44 @@ static uint64_t pcic_reg_read(void *opaque, hwaddr addr, unsigned size)
 
     if ((addr & ~3) == PCIPDR) {
         PCIHostState *phb = PCI_HOST_BRIDGE(s);
+        uint64_t v;
 
         if (!(s->par & 0x80000000)) {
+            static int pdr_noce;
+            if (++pdr_noce <= 10)
+                fprintf(stderr, "[PCIC] PCIPDR read but CE=0, par=0x%08x\n",
+                        s->par);
             return MAKE_64BIT_MASK(0, size * 8);
         }
-        return pci_data_read(phb->bus, s->par | (addr & 3), size);
+        v = pci_data_read(phb->bus, s->par | (addr & 3), size);
+        {
+            static int pdr_read;
+            uint32_t bus_num = (s->par >> 16) & 0xff;
+            uint32_t dev_num = (s->par >> 11) & 0x1f;
+            uint32_t reg_off = s->par & 0xfc;
+            if (bus_num == 0 && dev_num == 0) {
+                if (++pdr_read <= 200) {
+                    fprintf(stderr, "[PCI-CFG] R dev=%d reg=0x%02x => 0x%0*lx (#%d)\n",
+                            dev_num, reg_off, size * 2, (unsigned long)v, pdr_read);
+                }
+            }
+        }
+
+        /*
+         * Master-abort fixup: when no device answers, pci_data_read returns
+         * all-ones.  The vendor-ID register must stay 0xFFFF so the guest
+         * knows the slot is empty, but returning all-ones for BAR and other
+         * registers makes the QNX PCI server see phantom 4 GB I/O BARs and
+         * loop forever in its resource allocator.  Return 0 for every
+         * register except vendor/device ID on a master abort.
+         */
+        if (v == MAKE_64BIT_MASK(0, size * 8)) {
+            uint32_t reg = s->par & 0xfc;
+            if (reg != PCI_VENDOR_ID) {
+                v = 0;
+            }
+        }
+        return v;
     }
     return extract32(pcic_reg_read32(s, addr & ~3), shift, size * 8);
 }
@@ -296,6 +387,19 @@ static void pcic_reg_write(void *opaque, hwaddr addr, uint64_t val,
         PCIHostState *phb = PCI_HOST_BRIDGE(s);
 
         if (s->par & 0x80000000) {
+            {
+                static int pdr_write_count;
+                if (++pdr_write_count <= 100)
+                    fprintf(stderr, "[PCIC] PCIPDR write: par=0x%08x val=0x%0*lx (#%d)\n",
+                            s->par, (int)(size * 2), (unsigned long)val, pdr_write_count);
+            }
+            uint32_t bus_num = (s->par >> 16) & 0xff;
+            uint32_t dev_num = (s->par >> 11) & 0x1f;
+            uint32_t reg_off = s->par & 0xfc;
+            if (bus_num == 0 && dev_num == 0 && reg_off >= 0x04 && reg_off <= 0x3c) {
+                fprintf(stderr, "[PCI-CFG] W dev=%d reg=0x%02x <= 0x%0*lx\n",
+                        dev_num, reg_off, (int)(size * 2), (unsigned long)val);
+            }
             pci_data_write(phb->bus, s->par | (addr & 3), val, size);
         }
         return;
@@ -338,8 +442,8 @@ static MemTxResult pcic_mem##n##_read(void *opaque, hwaddr addr,            \
                                       MemTxAttrs attrs)                     \
 {                                                                           \
     SH7785PCICState *s = opaque;                                            \
-    uint32_t pci = pcic_master_addr(pcic_mem[n].base + addr, s->mbr[n],     \
-                                    s->mbmr[n], pcic_mem[n].mid);           \
+    uint32_t pci = pcic_master_addr(s->mbr[n] + addr, s->mbr[n],              \
+                                    s->mbmr[n], s->mbmr[n]);               \
                                                                             \
     return pcic_master_access(&s->as_mem, pci, val, size, false,         \
                               attrs);                                       \
@@ -349,8 +453,8 @@ static MemTxResult pcic_mem##n##_write(void *opaque, hwaddr addr,           \
                                        MemTxAttrs attrs)                    \
 {                                                                           \
     SH7785PCICState *s = opaque;                                            \
-    uint32_t pci = pcic_master_addr(pcic_mem[n].base + addr, s->mbr[n],     \
-                                    s->mbmr[n], pcic_mem[n].mid);           \
+    uint32_t pci = pcic_master_addr(s->mbr[n] + addr, s->mbr[n],           \
+                                    s->mbmr[n], s->mbmr[n]);           \
                                                                             \
     return pcic_master_access(&s->as_mem, pci, &val, size, true,         \
                               attrs);                                       \
@@ -366,6 +470,41 @@ static const MemoryRegionOps pcic_mem##n##_ops = {                          \
 PCIC_MEM_OPS(0)
 PCIC_MEM_OPS(1)
 PCIC_MEM_OPS(2)
+
+static MemTxResult pcic_mem2_read_trace(void *opaque, hwaddr addr,
+                                         uint64_t *val, unsigned size,
+                                         MemTxAttrs attrs)
+{
+    MemTxResult r = pcic_mem2_read(opaque, addr, val, size, attrs);
+    SH7785PCICState *s = opaque;
+    uint32_t pci = pcic_master_addr(s->mbr[2] + addr, s->mbr[2],
+                                    s->mbmr[2], s->mbmr[2]);
+    static int mem2_rd;
+    if (++mem2_rd <= 20)
+        fprintf(stderr, "[PCIC-MEM2] R cpu_off=0x%08lx pci=0x%08x val=0x%08lx sz=%d (#%d)\n",
+                (unsigned long)addr, pci, (unsigned long)*val, size, mem2_rd);
+    return r;
+}
+static MemTxResult pcic_mem2_write_trace(void *opaque, hwaddr addr,
+                                          uint64_t val, unsigned size,
+                                          MemTxAttrs attrs)
+{
+    SH7785PCICState *s = opaque;
+    uint32_t pci = pcic_master_addr(s->mbr[2] + addr, s->mbr[2],
+                                    s->mbmr[2], s->mbmr[2]);
+    static int mem2_wr;
+    if (++mem2_wr <= 20)
+        fprintf(stderr, "[PCIC-MEM2] W cpu_off=0x%08lx pci=0x%08x val=0x%08lx sz=%d (#%d)\n",
+                (unsigned long)addr, pci, (unsigned long)val, size, mem2_wr);
+    return pcic_mem2_write(opaque, addr, val, size, attrs);
+}
+static const MemoryRegionOps pcic_mem2_trace_ops = {
+    .read_with_attrs = pcic_mem2_read_trace,
+    .write_with_attrs = pcic_mem2_write_trace,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
 
 static MemTxResult pcic_io_read(void *opaque, hwaddr addr, uint64_t *val,
                                 unsigned size, MemTxAttrs attrs)
@@ -420,10 +559,42 @@ static const PCIIOMMUOps pcic_iommu_ops = {
 
 void sh7785_pcic_preset_target(SH7785PCICState *s, uint32_t mbar0)
 {
-    /* kept across resets, as the firmware would set it again */
     s->mbar0_preset = mbar0 & 0xfff00000;
     pci_set_long(s->config + PCI_BASE_ADDRESS_1, s->mbar0_preset);
     pcic_update_dma(s);
+}
+
+void sh7785_pcic_preset_target_windows(SH7785PCICState *s,
+                                       uint32_t lsr0, uint32_t lar0,
+                                       uint32_t lsr1, uint32_t lar1)
+{
+    s->lsr_preset[0] = lsr0;
+    s->lsr_preset[1] = lsr1;
+    s->lar_preset[0] = lar0;
+    s->lar_preset[1] = lar1;
+    s->lsr[0] = lsr0;
+    s->lsr[1] = lsr1;
+    s->lar[0] = lar0;
+    s->lar[1] = lar1;
+    pcic_update_dma(s);
+}
+
+void sh7785_pcic_preset_windows(SH7785PCICState *s,
+                                uint32_t mbr0, uint32_t mbmr0,
+                                uint32_t mbr2, uint32_t mbmr2,
+                                uint32_t iobr, uint32_t iobmr)
+{
+    s->mbr_preset[0]  = mbr0  & 0xfffc0000;
+    s->mbmr_preset[0] = mbmr0 & 0x00fc0000;
+    s->mbr_preset[2]  = mbr2  & 0xfffc0000;
+    s->mbmr_preset[2] = mbmr2 & 0x1ffc0000;
+    s->iobr_preset    = iobr  & 0xfffc0000;
+    s->iobmr_preset   = iobmr & 0x001c0000;
+
+    memcpy(s->mbr, s->mbr_preset, sizeof(s->mbr));
+    memcpy(s->mbmr, s->mbmr_preset, sizeof(s->mbmr));
+    s->iobr  = s->iobr_preset;
+    s->iobmr = s->iobmr_preset;
 }
 
 static void pcic_reset(DeviceState *dev)
@@ -433,11 +604,12 @@ static void pcic_reset(DeviceState *dev)
     pcic_config_reset(s);
     s->cr = s->ir = s->imr = s->aint = s->aintm = s->pint = s->pintm = 0;
     s->par = 0x80000000;
-    s->iobr = s->iobmr = 0;
-    memset(s->lsr, 0, sizeof(s->lsr));
-    memset(s->lar, 0, sizeof(s->lar));
-    memset(s->mbr, 0, sizeof(s->mbr));
-    memset(s->mbmr, 0, sizeof(s->mbmr));
+    memcpy(s->lsr, s->lsr_preset, sizeof(s->lsr));
+    memcpy(s->lar, s->lar_preset, sizeof(s->lar));
+    memcpy(s->mbr, s->mbr_preset, sizeof(s->mbr));
+    memcpy(s->mbmr, s->mbmr_preset, sizeof(s->mbmr));
+    s->iobr  = s->iobr_preset;
+    s->iobmr = s->iobmr_preset;
     memset(s->cscr, 0, sizeof(s->cscr));
     memset(s->csar, 0, sizeof(s->csar));
     pci_set_long(s->config + PCI_BASE_ADDRESS_1, s->mbar0_preset);
@@ -461,7 +633,7 @@ static void pcic_realize(DeviceState *dev, Error **errp)
                           pcic_mem[0].size);
     memory_region_init_io(&s->mem1, o, &pcic_mem1_ops, s, "sh7785-pcic.mem1",
                           pcic_mem[1].size);
-    memory_region_init_io(&s->mem2, o, &pcic_mem2_ops, s, "sh7785-pcic.mem2",
+    memory_region_init_io(&s->mem2, o, &pcic_mem2_trace_ops, s, "sh7785-pcic.mem2",
                           pcic_mem[2].size);
     memory_region_init_io(&s->io, o, &pcic_io_ops, s, "sh7785-pcic.io",
                           2 * MiB);
