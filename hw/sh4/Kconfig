@@ -52,3 +52,4 @@ config BMW_CIC
     depends on SH4
     select SH7785
     select CARMINE
+    select PFLASH_CFI02

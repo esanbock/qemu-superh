@@ -30,6 +30,9 @@
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/sysbus.h"
+#include "hw/sh4/bmw_cic_fpga.h"
+#include "system/blockdev.h"
+#include "hw/block/flash.h"
 #include "hw/core/irq.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
@@ -42,6 +45,7 @@
  */
 #define CIC_RAM_BASE    0x08000000
 #define CIC_RAM_SIZE    (128 * MiB)
+#define CIC_FLASH_SIZE  (128 * MiB)
 
 /* QNX startup header values from the CIC IFS */
 #define QNX_IMAGE_PADDR     0x08010000
@@ -65,8 +69,7 @@ struct BMWCICMachineState {
     bool kernel;
     MemoryRegion ram;
     MemoryRegion null_page;
-    MemoryRegion irqmask, irqmask_a7;
-    uint32_t board_irqmask;
+    PCIDevice *fpga;
 };
 
 static MemoryRegion *cic_ram_ref;
@@ -257,42 +260,6 @@ static void cic_exit_dump(void)
     fprintf(stderr, "=== END SYSPAGE ===\n");
 }
 
-static void cic_carmine_irq(void *opaque, int n, int level)
-{
-    BMWCICMachineState *s = opaque;
-
-    qemu_set_irq(sh7785_irl_input(s->soc), level ? 4 + 1 : 0);
-}
-
-/*
- * Board interrupt mask register at 0xFD000018: the startup's IRL
- * interrupt callouts set bit n to mask and clear it to unmask vector n.
- */
-static uint64_t cic_irqmask_read(void *opaque, hwaddr addr, unsigned size)
-{
-    BMWCICMachineState *s = opaque;
-
-    return addr == 0x18 ? s->board_irqmask : 0;
-}
-
-static void cic_irqmask_write(void *opaque, hwaddr addr, uint64_t val,
-                              unsigned size)
-{
-    BMWCICMachineState *s = opaque;
-
-    if (addr == 0x18) {
-        s->board_irqmask = val;
-    }
-}
-
-static const MemoryRegionOps cic_irqmask_ops = {
-    .read = cic_irqmask_read,
-    .write = cic_irqmask_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
-};
-
 static void cic_init(MachineState *machine)
 {
     BMWCICMachineState *s = BMW_CIC_MACHINE(machine);
@@ -318,17 +285,28 @@ static void cic_init(MachineState *machine)
      * double-fault loop.  A small RAM region here lets the handler
      * proceed and deliver SIGSEGV to the offending process.
      */
-    memory_region_init_ram(&s->null_page, NULL, "bmw-cic.null-page",
-                           4096, &error_fatal);
-    memory_region_add_subregion(sysmem, 0, &s->null_page);
+    {
+        DriveInfo *dinfo = drive_get(IF_PFLASH, 0, 0);
 
-    memory_region_init_io(&s->irqmask, NULL, &cic_irqmask_ops, s,
-                          "bmw-cic.irqmask", 0x20);
-    memory_region_add_subregion_overlap(sysmem, 0xfd000000, &s->irqmask, 10);
-    memory_region_init_alias(&s->irqmask_a7, NULL, "bmw-cic.irqmask-a7",
-                             &s->irqmask, 0, 0x20);
-    memory_region_add_subregion_overlap(sysmem, 0x1d000000,
-                                        &s->irqmask_a7, 10);
+        if (dinfo) {
+            /*
+             * NOR flash at physical 0: two Spansion S29GL512N (x16) side
+             * by side on the 32-bit bus, 128 MiB, 256 KiB erase units
+             * (the IPL names the part; the F3S partitions use 256 KiB
+             * units).  Layout: IPL, F3S partitions, the boot IFS at
+             * 0x280000, a second imagefs at 0x740000, BIOSCTRL at the top.
+             */
+            pflash_cfi02_register_with_device_width(
+                0, "bmw-cic.flash", CIC_FLASH_SIZE,
+                blk_by_legacy_dinfo(dinfo), 256 * KiB, 1, 4, 2,
+                0x0001, 0x227e, 0x2223, 0x2201, 0x555, 0x2aa, 0);
+        } else {
+            memory_region_init_ram(&s->null_page, NULL, "bmw-cic.null-page",
+                                   4096, &error_fatal);
+            memory_region_add_subregion(sysmem, 0, &s->null_page);
+        }
+    }
+
     cic_ram_ref = &s->ram;
     cic_cpu_ref = s->cpu;
     atexit(cic_exit_dump);
@@ -376,7 +354,7 @@ static void cic_init(MachineState *machine)
         }
 
         sh7785_pcic_preset_windows(pcic,
-            0xFD000000, 0x00FC0000,  /* MBR0/MBMR0: 16 MiB at 0xFD000000 */
+            0xDF000000, 0x00FC0000,  /* MBR0/MBMR0: 16 MiB, the FPGA BAR */
             0xC0000000, 0x1FFC0000,  /* MBR2/MBMR2: 512 MiB at 0xC0000000 */
             0xFE200000, 0x001C0000); /* IOBR/IOBMR: 2 MiB I/O */
         pcic->mbr_preset[1]  = 0x10000000;
@@ -396,13 +374,19 @@ static void cic_init(MachineState *machine)
         carmine_preset_bars(s->carmine, 0xC0000000, 0xC8000000);
 
         /*
-         * The Carmine interrupt reaches the CPU as IRL3-0 code 4 (QNX
-         * vector 4, INTEVT 0x280), per "setirq -s 0 -f 0 -i 4" in
-         * pci-l6_B001.cfg and the startup interrupt callouts.
+         * Board FPGA (PCI 10EE:7534) in slot 1, placed by the firmware
+         * at PCI 0xDF000000 (CPU 0xFD000000 through memory window 0).  It encodes the board's interrupt sources onto
+         * IRL3-0: the Carmine is source 4 (QNX vector 4, INTEVT 0x280),
+         * per "setirq -s 0 -f 0 -i 4" in pci-l6_B001.cfg.
          */
+        s->fpga = pci_new(PCI_DEVFN(1, 0), TYPE_CIC_FPGA);
+        cic_fpga_setup(s->fpga, 0xdf000000, sh7785_irl_input(s->soc));
+        pci_realize_and_unref(s->fpga, pci_bus, &error_fatal);
+
         extern void carmine_set_irq(PCIDevice *, qemu_irq);
         carmine_set_irq(s->carmine,
-                        qemu_allocate_irq(cic_carmine_irq, s, 0));
+                        qdev_get_gpio_in(DEVICE(s->fpga),
+                                         CIC_FPGA_IRQ_CARMINE));
 
         timer_init_ns(&cic_bar_timer, QEMU_CLOCK_VIRTUAL,
                        cic_bar_check, s->carmine);
@@ -533,39 +517,71 @@ static void cic_init(MachineState *machine)
         S("PATH=/proc/boot:/bin:/sbin:/usr/sbin:/usr/bin"); \
         S("LD_LIBRARY_PATH=/proc/boot:/lib:/lib/dll:/usr/lib")
 
-                ENT_EXT(0x04, 10, 5, 2);
-                S("/usr/bin/pci-sh7785"); S("pci-sh7785");
-                S("-c"); S("/proc/boot/pci-l6_B001.cfg");
-                S("-w"); S("50");
-                CIC_ENV;
-                ENT_END();
+                if (getenv("CIC_SRV_STARTER")) {
+                    /*
+                     * Start everything the way the real unit does: the
+                     * original srv-starter entry, but in the background
+                     * so the shell still comes up.  The display config
+                     * and splash links stand in for what the unit sets
+                     * up from storage we do not emulate.
+                     */
+                    ENT_BEGIN(4);
+                    S("/etc/splash_narrow.png"); S("/etc/splash.png");
+                    ENT_END();
+                    ENT_BEGIN(4);
+                    S("/etc/system/config/display_narrow.conf");
+                    S("/etc/system/config/display.conf");
+                    ENT_END();
 
-                ENT_WAITFOR("/dev/pci", 100);
-
-                ENT_EXT(0x04, 10, 4, 2);
-                S("/sbin/io-display"); S("io-display");
-                S("-dvid=0x10cf,did=0x202b");
-                S("-c"); S("/etc/system/config/display_narrow.conf");
-                CIC_ENV;
-                ENT_END();
-
-                ENT_WAITFOR("/dev/io-display", 100);
-
-                /* layermanager.cfg wants /etc/splash.png */
-                ENT_BEGIN(4);
-                S("/etc/splash_narrow.png"); S("/etc/splash.png");
-                ENT_END();
-
-                /*
-                 * Image executables are run-once (IFS_INO_RUNONCE_ELF):
-                 * set CIC_NO_LAYERMANAGER=1 to start it by hand instead.
-                 */
-                if (!getenv("CIC_NO_LAYERMANAGER")) {
-                    ENT_EXT(0x24, 11, 3, 2);
-                    S("/usr/bin/layermanager"); S("layermanager");
-                    S("-c"); S("/etc/layermanager.cfg");
+                    ENT_EXT(0x24, 30, 6, 5);
+                    S("/usr/bin/srv-starter-QNX"); S("srv-starter-QNX");
+                    S("-c"); S("/etc/starter.cfg");
+                    S("-vvv"); S("-g"); S("-u");
+                    S("PATH=/proc/boot:/bin:/sbin:/usr/sbin:/usr/bin:"
+                      "/usr/Hmi/bin:/mnt/EFS_RO/bin:/mnt/EFS_RO/sbin:"
+                      "/mnt/EFS_RO/usr/bin:/mnt/EFS_RO/opt/bin:"
+                      "/mnt/EFS_RO/usr/sbin");
+                    S("LD_LIBRARY_PATH=/proc/boot:/lib:/lib/dll:/usr/lib:"
+                      "/usr/Hmi/otf:/mnt/EFS_RO/Hmi/lib:"
+                      "/mnt/EFS_RO/lib/dll:/mnt/EFS_RO/usr/lib");
+                    S("SYSNAME=nto"); S("TERM=vt100");
+                    S("MALLOC_MMAP_NOZERO=1");
+                    ENT_END();
+                } else {
+                    ENT_EXT(0x04, 10, 5, 2);
+                    S("/usr/bin/pci-sh7785"); S("pci-sh7785");
+                    S("-c"); S("/proc/boot/pci-l6_B001.cfg");
+                    S("-w"); S("50");
                     CIC_ENV;
                     ENT_END();
+
+                    ENT_WAITFOR("/dev/pci", 100);
+
+                    ENT_EXT(0x04, 10, 4, 2);
+                    S("/sbin/io-display"); S("io-display");
+                    S("-dvid=0x10cf,did=0x202b");
+                    S("-c"); S("/etc/system/config/display_narrow.conf");
+                    CIC_ENV;
+                    ENT_END();
+
+                    ENT_WAITFOR("/dev/io-display", 100);
+
+                    /* layermanager.cfg wants /etc/splash.png */
+                    ENT_BEGIN(4);
+                    S("/etc/splash_narrow.png"); S("/etc/splash.png");
+                    ENT_END();
+
+                    /*
+                     * Image executables are run-once (IFS_INO_RUNONCE_ELF):
+                     * set CIC_NO_LAYERMANAGER=1 to start it by hand instead.
+                     */
+                    if (!getenv("CIC_NO_LAYERMANAGER")) {
+                        ENT_EXT(0x24, 11, 3, 2);
+                        S("/usr/bin/layermanager"); S("layermanager");
+                        S("-c"); S("/etc/layermanager.cfg");
+                        CIC_ENV;
+                        ENT_END();
+                    }
                 }
 
                 memcpy(w, sh_entry, sizeof(sh_entry));
