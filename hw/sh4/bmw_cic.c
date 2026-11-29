@@ -4,7 +4,7 @@
  * SH7785 (SH-4A) running QNX 6.3.2.  The CIC uses the same SoC as the
  * SH7785LCR evaluation board but with different external peripherals:
  *
- *   0x08000000  128 MiB DDR (29-bit area 2)
+ *   0x08000000  256 MiB DDR by default (the real unit has more)
  *   0xFFE00000  SCIF0 — serial console / debug
  *   0xFFEB0000  SCIF1 — secondary serial
  *   PCI slot    Fujitsu Carmine 2D GPU (stubbed)
@@ -19,6 +19,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/bswap.h"
 #include "qemu/error-report.h"
 #include "qapi/error.h"
 #include "cpu.h"
@@ -44,7 +45,7 @@
  * requests 84 MB with "-n84M".
  */
 #define CIC_RAM_BASE    0x08000000
-#define CIC_RAM_SIZE    (128 * MiB)
+#define CIC_RAM_SIZE    (256 * MiB)
 #define CIC_FLASH_SIZE  (128 * MiB)
 
 /* QNX startup header values from the CIC IFS */
@@ -70,6 +71,7 @@ struct BMWCICMachineState {
     MemoryRegion ram;
     MemoryRegion null_page;
     PCIDevice *fpga;
+    uint64_t ram_size;
 };
 
 static MemoryRegion *cic_ram_ref;
@@ -271,7 +273,18 @@ static void cic_init(MachineState *machine)
     qemu_register_reset(cic_cpu_reset, s);
 
     /* 128 MiB RAM at 0x08000000 (29-bit area 2) */
-    memory_region_init_ram(&s->ram, NULL, "bmw-cic.ram", CIC_RAM_SIZE,
+    /*
+     * The real IPL probes the DDR and passes its size to the QNX startup;
+     * the unit is reported to carry 1 GiB.  256 MiB is what fits at
+     * 0x08000000 below the device ranges, and is enough for the main
+     * application to start (with 128 MiB QNX is left with 44 MiB after
+     * the 84 MiB navigation NVRAM reservation).  CIC_RAM_MB overrides it.
+     */
+    s->ram_size = CIC_RAM_SIZE;
+    if (getenv("CIC_RAM_MB")) {
+        s->ram_size = (uint64_t)atoi(getenv("CIC_RAM_MB")) * MiB;
+    }
+    memory_region_init_ram(&s->ram, NULL, "bmw-cic.ram", s->ram_size,
                            &error_fatal);
     memory_region_add_subregion(sysmem, CIC_RAM_BASE, &s->ram);
 
@@ -349,7 +362,10 @@ static void cic_init(MachineState *machine)
             SysBusDevice *sb = SYS_BUS_DEVICE(pcic);
             MemoryRegion *mem1 = sysbus_mmio_get_region(sb,
                                                 SH7785_PCIC_MMIO_MEM1);
-            memory_region_add_subregion(sysmem, 0x10000000, mem1);
+            /* PCI memory space 1 sits where RAM beyond 128 MiB goes */
+            if (s->ram_size <= 128 * MiB) {
+                memory_region_add_subregion(sysmem, 0x10000000, mem1);
+            }
             /* mem2 at 0xC0000000 is already mapped by sh7785 SoC init */
         }
 
@@ -447,6 +463,21 @@ static void cic_init(MachineState *machine)
             } else {
                 fprintf(stderr, "[CIC] WARNING: P3 device memory pattern "
                         "not found\n");
+            }
+        }
+
+        /*
+         * Startup info "RAM" entry (type 1, 12 bytes: base, size) that an
+         * earlier patch of the image set to 128 MiB at 0x08000000.
+         */
+        {
+            static const uint8_t pat[] = { 0x01, 0x00, 0x0c, 0x00,
+                                           0x00, 0x00, 0x00, 0x08 };
+            uint8_t *p = memmem(buf, 0x100, pat, sizeof(pat));
+            if (p) {
+                stl_le_p(p + 8, s->ram_size);
+                fprintf(stderr, "[CIC] Patched IFS: startup RAM size "
+                        "%" PRIu64 " MiB\n", s->ram_size / MiB);
             }
         }
 
