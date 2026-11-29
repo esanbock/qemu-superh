@@ -18,6 +18,7 @@
  */
 #include "qemu/osdep.h"
 #include "cpu.h"
+#include "qemu/log.h"
 #include "exec/helper-proto.h"
 #include "accel/tcg/cpu-ldst.h"
 #include "accel/tcg/cpu-loop.h"
@@ -98,6 +99,25 @@ void helper_trapa(CPUSH4State *env, uint32_t tra)
 {
     env->tra = tra << 2;
     raise_exception(env, 0x160, 0);
+}
+
+void helper_cic_kret(CPUSH4State *env, uint32_t info)
+{
+#ifndef CONFIG_USER_ONLY
+    int asid = env->pteh & 0xff;
+
+    if ((env->sr & (1u << SR_MD)) || asid < cic_ktrace_min_asid()) {
+        return;
+    }
+    fprintf(stderr, "[KT] a=%d ret=%d %s r0=%08x\n", asid, info & 0xff,
+            (info & 0x100) ? "ERR" : "ok", (uint32_t)env->gregs[0]);
+    if ((info & 0xff) == 15) {
+        cic_kt_window = 0;
+        if (cic_ktrace_exec_mode() == 1) {
+            qemu_loglevel &= ~(CPU_LOG_EXEC | CPU_LOG_TB_CPU);
+        }
+    }
+#endif
 }
 
 void helper_exclusive(CPUSH4State *env)

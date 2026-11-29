@@ -56,6 +56,10 @@ static TCGTBCPUState superh_get_tb_cpu_state(CPUState *cs)
             | (env->movcal_backup ? TB_FLAG_PENDING_MOVCA : 0); /* Bit 3 */
 #ifdef CONFIG_USER_ONLY
     flags |= TB_FLAG_UNALIGN * !cs->prctl_unalign_sigbus;
+#else
+    if (env->features & SH_FEATURE_SH4A) {
+        flags |= TB_FLAG_UNALIGN;
+    }
 #endif
 
     return (TCGTBCPUState){
@@ -343,7 +347,7 @@ static const TCGCPUOps superh_tcg_ops = {
 
 #ifndef CONFIG_USER_ONLY
     .tlb_fill = superh_cpu_tlb_fill,
-    .pointer_wrap = cpu_pointer_wrap_notreached,
+    .pointer_wrap = cpu_pointer_wrap_uint32,
     .cpu_exec_interrupt = superh_cpu_exec_interrupt,
     .cpu_exec_halt = superh_cpu_has_work,
     .cpu_exec_reset = cpu_reset,

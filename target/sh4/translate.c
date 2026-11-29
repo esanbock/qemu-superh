@@ -63,7 +63,7 @@ typedef struct DisasContext {
 #define UNALIGN(C)   (ctx->tbflags & TB_FLAG_UNALIGN ? MO_UNALN : MO_ALIGN)
 #else
 #define IS_USER(ctx) (!(ctx->tbflags & (1u << SR_MD)))
-#define UNALIGN(C)   MO_ALIGN
+#define UNALIGN(C)   (ctx->tbflags & TB_FLAG_UNALIGN ? MO_UNALN : MO_ALIGN)
 #endif
 
 /* Target-specific values for ctx->base.is_jmp.  */
@@ -526,7 +526,7 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv addr = tcg_constant_i32(ctx->base.pc_next + 4 + B7_0 * 2);
             tcg_gen_qemu_ld_i32(REG(B11_8), addr, ctx->memidx,
-                                MO_TESW | MO_ALIGN);
+                                MO_TESW | UNALIGN(C));
         }
         return;
     case 0xd000: /* mov.l @(disp,PC),Rn */
@@ -534,7 +534,7 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv addr = tcg_constant_i32((ctx->base.pc_next + 4 + B7_0 * 4) & ~3);
             tcg_gen_qemu_ld_i32(REG(B11_8), addr, ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
         }
         return;
     case 0x7000: /* add #imm,Rn */
@@ -801,10 +801,10 @@ static void _decode_opc(DisasContext * ctx)
             TCGv arg0, arg1;
             arg0 = tcg_temp_new();
             tcg_gen_qemu_ld_i32(arg0, REG(B7_4), ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
             arg1 = tcg_temp_new();
             tcg_gen_qemu_ld_i32(arg1, REG(B11_8), ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
             gen_helper_macl(tcg_env, arg0, arg1);
             tcg_gen_addi_i32(REG(B7_4), REG(B7_4), 4);
             tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 4);
@@ -815,10 +815,10 @@ static void _decode_opc(DisasContext * ctx)
             TCGv arg0, arg1;
             arg0 = tcg_temp_new();
             tcg_gen_qemu_ld_i32(arg0, REG(B7_4), ctx->memidx,
-                                MO_TESW | MO_ALIGN);
+                                MO_TESW | UNALIGN(C));
             arg1 = tcg_temp_new();
             tcg_gen_qemu_ld_i32(arg1, REG(B11_8), ctx->memidx,
-                                MO_TESW | MO_ALIGN);
+                                MO_TESW | UNALIGN(C));
             gen_helper_macw(tcg_env, arg0, arg1);
             tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 2);
             tcg_gen_addi_i32(REG(B7_4), REG(B7_4), 2);
@@ -969,10 +969,10 @@ static void _decode_opc(DisasContext * ctx)
             TCGv_i64 fp = tcg_temp_new_i64();
             gen_load_fpr64(ctx, fp, XHACK(B7_4));
             tcg_gen_qemu_st_i64(fp, REG(B11_8), ctx->memidx,
-                                MO_TEUQ | MO_ALIGN);
+                                MO_TEUQ | UNALIGN(C));
         } else {
             tcg_gen_qemu_st_i32(FREG(B7_4), REG(B11_8), ctx->memidx,
-                                MO_TEUL | MO_ALIGN);
+                                MO_TEUL | UNALIGN(C));
         }
         return;
     case 0xf008: /* fmov @Rm,{F,D,X}Rn - FPSCR: Nothing */
@@ -980,11 +980,11 @@ static void _decode_opc(DisasContext * ctx)
         if (ctx->tbflags & FPSCR_SZ) {
             TCGv_i64 fp = tcg_temp_new_i64();
             tcg_gen_qemu_ld_i64(fp, REG(B7_4), ctx->memidx,
-                                MO_TEUQ | MO_ALIGN);
+                                MO_TEUQ | UNALIGN(C));
             gen_store_fpr64(ctx, fp, XHACK(B11_8));
         } else {
             tcg_gen_qemu_ld_i32(FREG(B11_8), REG(B7_4), ctx->memidx,
-                                MO_TEUL | MO_ALIGN);
+                                MO_TEUL | UNALIGN(C));
         }
         return;
     case 0xf009: /* fmov @Rm+,{F,D,X}Rn - FPSCR: Nothing */
@@ -992,12 +992,12 @@ static void _decode_opc(DisasContext * ctx)
         if (ctx->tbflags & FPSCR_SZ) {
             TCGv_i64 fp = tcg_temp_new_i64();
             tcg_gen_qemu_ld_i64(fp, REG(B7_4), ctx->memidx,
-                                MO_TEUQ | MO_ALIGN);
+                                MO_TEUQ | UNALIGN(C));
             gen_store_fpr64(ctx, fp, XHACK(B11_8));
             tcg_gen_addi_i32(REG(B7_4), REG(B7_4), 8);
         } else {
             tcg_gen_qemu_ld_i32(FREG(B11_8), REG(B7_4), ctx->memidx,
-                                MO_TEUL | MO_ALIGN);
+                                MO_TEUL | UNALIGN(C));
             tcg_gen_addi_i32(REG(B7_4), REG(B7_4), 4);
         }
         return;
@@ -1010,11 +1010,11 @@ static void _decode_opc(DisasContext * ctx)
                 gen_load_fpr64(ctx, fp, XHACK(B7_4));
                 tcg_gen_subi_i32(addr, REG(B11_8), 8);
                 tcg_gen_qemu_st_i64(fp, addr, ctx->memidx,
-                                    MO_TEUQ | MO_ALIGN);
+                                    MO_TEUQ | UNALIGN(C));
             } else {
                 tcg_gen_subi_i32(addr, REG(B11_8), 4);
                 tcg_gen_qemu_st_i32(FREG(B7_4), addr, ctx->memidx,
-                                    MO_TEUL | MO_ALIGN);
+                                    MO_TEUL | UNALIGN(C));
             }
             tcg_gen_mov_i32(REG(B11_8), addr);
         }
@@ -1027,11 +1027,11 @@ static void _decode_opc(DisasContext * ctx)
             if (ctx->tbflags & FPSCR_SZ) {
                 TCGv_i64 fp = tcg_temp_new_i64();
                 tcg_gen_qemu_ld_i64(fp, addr, ctx->memidx,
-                                    MO_TEUQ | MO_ALIGN);
+                                    MO_TEUQ | UNALIGN(C));
                 gen_store_fpr64(ctx, fp, XHACK(B11_8));
             } else {
                 tcg_gen_qemu_ld_i32(FREG(B11_8), addr, ctx->memidx,
-                                    MO_TEUL | MO_ALIGN);
+                                    MO_TEUL | UNALIGN(C));
             }
         }
         return;
@@ -1044,10 +1044,10 @@ static void _decode_opc(DisasContext * ctx)
                 TCGv_i64 fp = tcg_temp_new_i64();
                 gen_load_fpr64(ctx, fp, XHACK(B7_4));
                 tcg_gen_qemu_st_i64(fp, addr, ctx->memidx,
-                                    MO_TEUQ | MO_ALIGN);
+                                    MO_TEUQ | UNALIGN(C));
             } else {
                 tcg_gen_qemu_st_i32(FREG(B7_4), addr, ctx->memidx,
-                                    MO_TEUL | MO_ALIGN);
+                                    MO_TEUL | UNALIGN(C));
             }
         }
         return;
@@ -1177,14 +1177,14 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv addr = tcg_temp_new();
             tcg_gen_addi_i32(addr, cpu_gbr, B7_0 * 2);
-            tcg_gen_qemu_ld_i32(REG(0), addr, ctx->memidx, MO_TESW | MO_ALIGN);
+            tcg_gen_qemu_ld_i32(REG(0), addr, ctx->memidx, MO_TESW | UNALIGN(C));
         }
         return;
     case 0xc600: /* mov.l @(disp,GBR),R0 */
         {
             TCGv addr = tcg_temp_new();
             tcg_gen_addi_i32(addr, cpu_gbr, B7_0 * 4);
-            tcg_gen_qemu_ld_i32(REG(0), addr, ctx->memidx, MO_TESL | MO_ALIGN);
+            tcg_gen_qemu_ld_i32(REG(0), addr, ctx->memidx, MO_TESL | UNALIGN(C));
         }
         return;
     case 0xc000: /* mov.b R0,@(disp,GBR) */
@@ -1198,14 +1198,14 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv addr = tcg_temp_new();
             tcg_gen_addi_i32(addr, cpu_gbr, B7_0 * 2);
-            tcg_gen_qemu_st_i32(REG(0), addr, ctx->memidx, MO_TEUW | MO_ALIGN);
+            tcg_gen_qemu_st_i32(REG(0), addr, ctx->memidx, MO_TEUW | UNALIGN(C));
         }
         return;
     case 0xc200: /* mov.l R0,@(disp,GBR) */
         {
             TCGv addr = tcg_temp_new();
             tcg_gen_addi_i32(addr, cpu_gbr, B7_0 * 4);
-            tcg_gen_qemu_st_i32(REG(0), addr, ctx->memidx, MO_TEUL | MO_ALIGN);
+            tcg_gen_qemu_st_i32(REG(0), addr, ctx->memidx, MO_TEUL | UNALIGN(C));
         }
         return;
     case 0x8000: /* mov.b R0,@(disp,Rn) */
@@ -1307,7 +1307,7 @@ static void _decode_opc(DisasContext * ctx)
     case 0x4087: /* ldc.l @Rm+,Rn_BANK */
         CHECK_PRIVILEGED
         tcg_gen_qemu_ld_i32(ALTREG(B6_4), REG(B11_8), ctx->memidx,
-                            MO_TESL | MO_ALIGN);
+                            MO_TESL | UNALIGN(C));
         tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 4);
         return;
     case 0x0082: /* stc Rm_BANK,Rn */
@@ -1320,7 +1320,7 @@ static void _decode_opc(DisasContext * ctx)
             TCGv addr = tcg_temp_new();
             tcg_gen_subi_i32(addr, REG(B11_8), 4);
             tcg_gen_qemu_st_i32(ALTREG(B6_4), addr, ctx->memidx,
-                                MO_TEUL | MO_ALIGN);
+                                MO_TEUL | UNALIGN(C));
             tcg_gen_mov_i32(REG(B11_8), addr);
         }
         return;
@@ -1377,7 +1377,7 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv val = tcg_temp_new();
             tcg_gen_qemu_ld_i32(val, REG(B11_8), ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
             tcg_gen_andi_i32(val, val, 0x700083f3);
             gen_write_sr(val);
             tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 4);
@@ -1395,7 +1395,7 @@ static void _decode_opc(DisasContext * ctx)
             TCGv val = tcg_temp_new();
             tcg_gen_subi_i32(addr, REG(B11_8), 4);
             gen_read_sr(val);
-            tcg_gen_qemu_st_i32(val, addr, ctx->memidx, MO_TEUL | MO_ALIGN);
+            tcg_gen_qemu_st_i32(val, addr, ctx->memidx, MO_TEUL | UNALIGN(C));
             tcg_gen_mov_i32(REG(B11_8), addr);
         }
         return;
@@ -1407,7 +1407,7 @@ static void _decode_opc(DisasContext * ctx)
   case ldpnum:                                                       \
     prechk                                                           \
     tcg_gen_qemu_ld_i32(cpu_##reg, REG(B11_8), ctx->memidx,          \
-                        MO_TESL | MO_ALIGN);                         \
+                        MO_TESL | UNALIGN(C));                       \
     tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 4);                     \
     return;
 #define ST(reg,stnum,stpnum,prechk)                \
@@ -1421,7 +1421,7 @@ static void _decode_opc(DisasContext * ctx)
         TCGv addr = tcg_temp_new();                                  \
         tcg_gen_subi_i32(addr, REG(B11_8), 4);                       \
         tcg_gen_qemu_st_i32(cpu_##reg, addr, ctx->memidx,            \
-                            MO_TEUL | MO_ALIGN);                     \
+                            MO_TEUL | UNALIGN(C));                   \
         tcg_gen_mov_i32(REG(B11_8), addr);                           \
     }                                                                \
     return;
@@ -1449,7 +1449,7 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv addr = tcg_temp_new();
             tcg_gen_qemu_ld_i32(addr, REG(B11_8), ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
             tcg_gen_addi_i32(REG(B11_8), REG(B11_8), 4);
             gen_helper_ld_fpscr(tcg_env, addr);
             ctx->base.is_jmp = DISAS_STOP;
@@ -1467,7 +1467,7 @@ static void _decode_opc(DisasContext * ctx)
             tcg_gen_andi_i32(val, cpu_fpscr, 0x003fffff);
             addr = tcg_temp_new();
             tcg_gen_subi_i32(addr, REG(B11_8), 4);
-            tcg_gen_qemu_st_i32(val, addr, ctx->memidx, MO_TEUL | MO_ALIGN);
+            tcg_gen_qemu_st_i32(val, addr, ctx->memidx, MO_TEUL | UNALIGN(C));
             tcg_gen_mov_i32(REG(B11_8), addr);
         }
         return;
@@ -1475,10 +1475,10 @@ static void _decode_opc(DisasContext * ctx)
         {
             TCGv val = tcg_temp_new();
             tcg_gen_qemu_ld_i32(val, REG(B11_8), ctx->memidx,
-                                MO_TEUL | MO_ALIGN);
+                                MO_TEUL | UNALIGN(C));
             gen_helper_movcal(tcg_env, REG(B11_8), val);
             tcg_gen_qemu_st_i32(REG(0), REG(B11_8), ctx->memidx,
-                                MO_TEUL | MO_ALIGN);
+                                MO_TEUL | UNALIGN(C));
         }
         ctx->has_movcal = 1;
         return;
@@ -1521,12 +1521,12 @@ static void _decode_opc(DisasContext * ctx)
                 tmp = tcg_temp_new();
                 tcg_gen_atomic_cmpxchg_i32(tmp, REG(B11_8), cpu_lock_value,
                                            REG(0), ctx->memidx,
-                                           MO_TEUL | MO_ALIGN);
+                                           MO_TEUL | UNALIGN(C));
                 tcg_gen_setcond_i32(TCG_COND_EQ, cpu_sr_t, tmp, cpu_lock_value);
             } else {
                 tcg_gen_brcondi_i32(TCG_COND_EQ, cpu_lock_addr, -1, fail);
                 tcg_gen_qemu_st_i32(REG(0), REG(B11_8), ctx->memidx,
-                                    MO_TEUL | MO_ALIGN);
+                                    MO_TEUL | UNALIGN(C));
                 tcg_gen_movi_i32(cpu_sr_t, 1);
             }
             tcg_gen_br(done);
@@ -1552,12 +1552,12 @@ static void _decode_opc(DisasContext * ctx)
             TCGv tmp = tcg_temp_new();
             tcg_gen_mov_i32(tmp, REG(B11_8));
             tcg_gen_qemu_ld_i32(REG(0), REG(B11_8), ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
             tcg_gen_mov_i32(cpu_lock_value, REG(0));
             tcg_gen_mov_i32(cpu_lock_addr, tmp);
         } else {
             tcg_gen_qemu_ld_i32(REG(0), REG(B11_8), ctx->memidx,
-                                MO_TESL | MO_ALIGN);
+                                MO_TESL | UNALIGN(C));
             tcg_gen_movi_i32(cpu_lock_addr, 0);
         }
         return;
@@ -1572,6 +1572,16 @@ static void _decode_opc(DisasContext * ctx)
            a cache miss. Given that we only partially emulate caches
            it is safe to simply ignore them. */
 #ifndef CONFIG_USER_ONLY
+        {
+            /*
+             * The cache operation itself is a no-op, but it still takes
+             * data TLB miss / protection exceptions.  QNX relies on
+             * "ocbp @spc" to fault the page in before reading it with
+             * exceptions unrecoverable.
+             */
+            TCGv probe = tcg_temp_new();
+            tcg_gen_qemu_ld_i32(probe, REG(B11_8), ctx->memidx, MO_UB);
+        }
         if (sh4_exact_dcache) {
             gen_helper_ocbwb(tcg_env, REG(B11_8));
         }
@@ -2286,6 +2296,22 @@ static void sh4_tr_translate_insn(DisasContextBase *dcbase, CPUState *cs)
 #endif
 
     ctx->opcode = translator_lduw(env, &ctx->base, ctx->base.pc_next);
+#ifndef CONFIG_USER_ONLY
+    /*
+     * QNX libc kernel-call stubs are "trapa #n; bra ok; nop; nop; bra err":
+     * the kernel resumes at trapa+2 on success and trapa+8 on error.
+     */
+    if (ctx->opcode == 0xa006 && cic_ktrace_min_asid() >= 0) {
+        uint8_t b[8];
+        if (cpu_memory_rw_debug(cs, ctx->base.pc_next - 8, b, 8, 0) == 0) {
+            if (b[7] == 0xc3) {
+                gen_helper_cic_kret(tcg_env, tcg_constant_i32(b[6]));
+            } else if (b[1] == 0xc3 && b[2] == 0x06 && b[3] == 0xa0) {
+                gen_helper_cic_kret(tcg_env, tcg_constant_i32(b[0] | 0x100));
+            }
+        }
+    }
+#endif
     decode_opc(ctx);
     ctx->base.pc_next += 2;
 }

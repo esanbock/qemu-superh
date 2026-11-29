@@ -207,6 +207,8 @@ typedef struct CPUArchState {
 
     tlb_t itlb[ITLB_SIZE];      /* instruction translation table */
     tlb_t utlb[UTLB_SIZE];      /* unified translation table */
+    tlb_t utlb_shadow[UTLB_SIZE]; /* snapshot before TI invalidation */
+    int utlb_shadow_valid;
     pmb_t pmb[PMB_SIZE];        /* SH-4A privileged space mapping buffer */
     uint32_t pascr;             /* SH-4A physical address space control */
 
@@ -284,6 +286,9 @@ bool superh_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
                          MMUAccessType access_type, int mmu_idx,
                          bool probe, uintptr_t retaddr);
 void superh_cpu_do_interrupt(CPUState *cpu);
+int cic_ktrace_min_asid(void);
+extern int cic_kt_window;
+int cic_ktrace_exec_mode(void);
 bool superh_cpu_exec_interrupt(CPUState *cpu, int int_req);
 void cpu_sh4_invalidate_tlb(CPUSH4State *s);
 uint32_t cpu_sh4_read_mmaped_itlb_addr(CPUSH4State *s,

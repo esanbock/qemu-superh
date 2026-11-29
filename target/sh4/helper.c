@@ -59,6 +59,111 @@ int cpu_sh4_is_cached(CPUSH4State *env, uint32_t addr)
 
 #else /* !CONFIG_USER_ONLY */
 
+/* QNX kernel-call trace for user processes: CIC_KTRACE=<lowest asid> */
+int cic_ktrace_min_asid(void)
+{
+    static int min = -2;
+    if (min == -2) {
+        const char *e = getenv("CIC_KTRACE");
+        min = e ? atoi(e) : -1;
+    }
+    return min;
+}
+
+static void cic_ktrace_dump(CPUState *cs, uint32_t addr, uint32_t len)
+{
+    uint8_t b[288];
+    char asc[sizeof(b) + 1];
+    uint32_t i, n = MIN(len, sizeof(b));
+
+    if (!n || cpu_memory_rw_debug(cs, addr, b, n, 0) != 0) {
+        fprintf(stderr, "[KT]     @%08x len=%u (unreadable)\n", addr, len);
+        return;
+    }
+    fprintf(stderr, "[KT]     @%08x len=%u:", addr, len);
+    for (i = 0; i < n; i++) {
+        fprintf(stderr, "%s%02x", (i & 3) ? "" : " ", b[i]);
+        asc[i] = (b[i] >= 0x20 && b[i] < 0x7f) ? b[i] : '.';
+    }
+    asc[n] = 0;
+    fprintf(stderr, " |%s|\n", asc);
+}
+
+int cic_kt_window;
+
+static uint32_t cic_ktrace_iov(CPUState *cs, uint32_t ptr, int32_t parts)
+{
+    uint32_t total = 0;
+    int i;
+
+    if (parts < 0) {
+        cic_ktrace_dump(cs, ptr, -parts);
+        return -parts;
+    }
+    for (i = 0; i < parts && i < 4; i++) {
+        uint32_t iov[2];
+        if (cpu_memory_rw_debug(cs, ptr + 8 * i, iov, 8, 0) != 0) {
+            break;
+        }
+        cic_ktrace_dump(cs, le32_to_cpu(iov[0]), le32_to_cpu(iov[1]));
+        total += le32_to_cpu(iov[1]);
+    }
+    return total;
+}
+
+/* CIC_KTRACE_EXEC: 1 = kernel path of big replies, 2 = user path after PCI config read */
+int cic_ktrace_exec_mode(void)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *e = getenv("CIC_KTRACE_EXEC");
+        mode = e ? atoi(e) : 0;
+    }
+    return mode;
+}
+
+static void cic_ktrace_call(CPUState *cs, CPUSH4State *env)
+{
+    int num = env->tra >> 2;
+
+    if (cic_ktrace_exec_mode() == 2) {
+        if (num == 11 && (int32_t)env->gregs[6] > 0) {
+            uint32_t iov[2] = { 0, 0 };
+            uint8_t h[8] = { 0 };
+            cpu_memory_rw_debug(cs, env->gregs[5], iov, 8, 0);
+            cpu_memory_rw_debug(cs, le32_to_cpu(iov[0]), h, 8, 0);
+            if (!memcmp(h, "\x13\x01\x1c\x01\x0d\x00\x06\x00", 8)) {
+                qemu_loglevel |= CPU_LOG_EXEC;
+            }
+        } else if (num == 13 && (env->pteh & 0xff) == 5) {
+            qemu_loglevel &= ~CPU_LOG_EXEC;
+        }
+    }
+
+    fprintf(stderr, "[KT] a=%d call=%d pc=%08x r4=%08x r5=%08x r6=%08x "
+            "r7=%08x r8=%08x\n", (int)(env->pteh & 0xff), num,
+            (uint32_t)env->pc, (uint32_t)env->gregs[4],
+            (uint32_t)env->gregs[5], (uint32_t)env->gregs[6],
+            (uint32_t)env->gregs[7], (uint32_t)env->gregs[8]);
+    if (num == 11 || num == 12) {           /* MsgSendv[nc]: coid, siov, sparts */
+        cic_ktrace_iov(cs, env->gregs[5], (int32_t)env->gregs[6]);
+        if ((int32_t)env->gregs[8] > 0) {   /* reply iov: addresses only */
+            uint32_t iov[2] = { 0, 0 };
+            cpu_memory_rw_debug(cs, env->gregs[7], iov, 8, 0);
+            fprintf(stderr, "[KT]     riov[0] @%08x len=%u\n",
+                    le32_to_cpu(iov[0]), le32_to_cpu(iov[1]));
+        }
+    } else if (num == 15) {                 /* MsgReplyv: rcvid, status, iov, parts */
+        /* open a detail window (kernel exceptions, TLB loads) for big replies */
+        if (cic_ktrace_iov(cs, env->gregs[6], (int32_t)env->gregs[7]) >= 200) {
+            cic_kt_window = 400;
+            if (cic_ktrace_exec_mode() == 1) {
+                qemu_loglevel |= CPU_LOG_EXEC | CPU_LOG_TB_CPU;
+            }
+        }
+    }
+}
+
 void superh_cpu_do_interrupt(CPUState *cs)
 {
     CPUSH4State *env = cpu_env(cs);
@@ -71,19 +176,285 @@ void superh_cpu_do_interrupt(CPUState *cs)
     do_exp = cs->exception_index != -1;
     do_irq = do_irq && (cs->exception_index == -1);
 
+    if (cic_kt_window > 0) {
+        cic_kt_window--;
+        fprintf(stderr, "[KT-X] %s=0x%03x pc=%08x pr=%08x tea=%08x pteh=%08x "
+                "sr=%08x r0=%08x r4=%08x r5=%08x r6=%08x\n",
+                do_exp ? "exc" : "irq", irq_vector, (uint32_t)env->pc,
+                (uint32_t)env->pr, (uint32_t)env->tea, (uint32_t)env->pteh,
+                (uint32_t)cpu_read_sr(env),
+                (uint32_t)env->gregs[(env->sr & (1u << SR_MD)) &&
+                                     (env->sr & (1u << SR_RB)) ? 16 : 0],
+                (uint32_t)env->gregs[4], (uint32_t)env->gregs[5],
+                (uint32_t)env->gregs[6]);
+    }
+
+    if (do_exp && cs->exception_index == 0x160 &&
+        !(env->sr & (1u << SR_MD)) && cic_ktrace_min_asid() >= 0 &&
+        (int)(env->pteh & 0xff) >= cic_ktrace_min_asid()) {
+        cic_ktrace_call(cs, env);
+    }
+
+    if (do_exp && !(env->sr & (1u << SR_MD))) {
+        int ex = cs->exception_index;
+        if (ex == 0x0a0 || ex == 0x0c0 || ex == 0x0e0 || ex == 0x100 ||
+            ex == 0x120 || ex == 0x1a0 ||
+            (ex == 0x180 && (env->pteh & 0xff) > 2)) {
+            static int uexc_count;
+            if (++uexc_count <= 200) {
+                fprintf(stderr, "[SH4-UEXC] exc=0x%03x pc=0x%08x pr=0x%08x "
+                        "tea=0x%08x asid=%d r15=0x%08x r0=0x%08x r1=0x%08x "
+                        "(#%d)\n", ex, (uint32_t)env->pc,
+                        (uint32_t)env->pr, (uint32_t)env->tea,
+                        (int)(env->pteh & 0xff), (uint32_t)env->gregs[15],
+                        (uint32_t)env->gregs[0], (uint32_t)env->gregs[1],
+                        uexc_count);
+            }
+        }
+    }
+
+    /*
+     * Diagnostic aid: the QNX kernel crash path calls kprintf() (which
+     * saves FP varargs registers) with SR.MD=1, SR.RB=1 and SR.FD=1.
+     * Enable the FPU there instead of faulting so the "Shutdown" dump
+     * reaches the console.
+     */
+    if (do_exp && (cs->exception_index == 0x800 ||
+                   cs->exception_index == 0x820) &&
+        (env->sr & (1u << SR_MD)) && (env->sr & (1u << SR_RB)) &&
+        !(env->sr & (1u << SR_BL))) {
+        static int fd_fix;
+        if (++fd_fix <= 5) {
+            fprintf(stderr, "[SH4] FPU-disabled in kernel RB=1 context "
+                    "pc=0x%08x pr=0x%08x r4=0x%08x r5=0x%08x: enabling "
+                    "FPU (#%d)\n", (uint32_t)env->pc, (uint32_t)env->pr,
+                    (uint32_t)env->gregs[20], (uint32_t)env->gregs[21],
+                    fd_fix);
+        }
+        env->sr &= ~(1u << SR_FD);
+        cs->exception_index = -1;
+        return;
+    }
+
     if (env->sr & (1u << SR_BL)) {
         if (do_exp && cs->exception_index != 0x1e0) {
-            /* In theory a masked exception generates a reset exception,
-               which in turn jumps to the reset vector. However this only
-               works when using a bootloader. When using a kernel and an
-               initrd, they need to be reloaded and the program counter
-               should be loaded with the kernel entry point.
-               qemu_system_reset_request takes care of that.  */
-            qemu_log_mask(LOG_GUEST_ERROR, "sh4: exception 0x%03x at pc "
-                          "0x%08x with SR.BL set, resetting (tea 0x%08x)\n",
-                          cs->exception_index, env->pc, env->tea);
-            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
-            return;
+            /*
+             * Double fault: exception while SR.BL is set.
+             * Real hardware resets the CPU.  We clear BL and re-deliver
+             * so the nested exception handler (e.g. TLB miss) can run.
+             * After handling, RTE returns to the faulting instruction
+             * inside the original exception handler, which then proceeds.
+             *
+             * SPC/SSR get overwritten, but the original handler already
+             * saved them to its stack, so this is safe.
+             *
+             * Track SPC to detect infinite loops (same instruction keeps
+             * double-faulting after re-delivery).
+             */
+            {
+                static int dflt_total;
+                uint32_t tea = (uint32_t)env->tea;
+                int exc = cs->exception_index;
+
+                /*
+                 * For DTLB miss double faults on UTLB-mapped addresses,
+                 * try to resolve by looking up the SH4 UTLB directly and
+                 * installing the entry in the softmmu TLB. This handles
+                 * the common case where the softmmu TLB was flushed (e.g.
+                 * by ASID change) but the SH4 UTLB still has the entry.
+                 */
+                if ((exc == 0x040 || exc == 0x060) && tea < 0x80000000) {
+                    /*
+                     * Near-NULL double faults: the kernel exception
+                     * handler accesses the user's stack (via r15)
+                     * before switching to the kernel stack.  If r15
+                     * points near NULL, that access TLB-misses and
+                     * causes an infinite double-fault loop.  Install
+                     * a softmmu mapping for the NULL page immediately
+                     * so the handler can proceed.  PA 0 has a small
+                     * scratch RAM region (bmw-cic.null-page).
+                     */
+                    if (tea < 0x1000) {
+                        int mmu_idx = (env->sr & (1u << SR_MD))
+                                      ? 0 : 1;
+                        tlb_set_page(cs, 0, 0,
+                            PAGE_READ | PAGE_WRITE | PAGE_EXEC,
+                            mmu_idx, TARGET_PAGE_SIZE);
+                        if (++dflt_total <= 20) {
+                            fprintf(stderr, "[SH4-DFLT] null-page map "
+                                "tea=0x%08x r15=0x%08x spc=0x%08x "
+                                "(#%d)\n", tea,
+                                (uint32_t)env->gregs[15],
+                                (uint32_t)env->spc, dflt_total);
+                        }
+                        cs->exception_index = -1;
+                        return;
+                    }
+                    int use_asid = !(env->mmucr & MMUCR_SV) ||
+                                   !(env->sr & (1u << SR_MD));
+                    uint8_t asid = env->pteh & 0xff;
+                    /*
+                     * Check both live UTLB and shadow (pre-TI snapshot).
+                     * After TI invalidation the live UTLB is empty but
+                     * the shadow still has the old entries which are
+                     * valid for the current context.
+                     */
+                    int pass;
+                    for (pass = 0; pass < 2; pass++) {
+                        tlb_t *tbl = (pass == 0) ? env->utlb
+                                                 : env->utlb_shadow;
+                        int tbl_valid = (pass == 0) ? 1
+                                                    : env->utlb_shadow_valid;
+                        if (!tbl_valid) continue;
+                        for (int i = 0; i < UTLB_SIZE; i++) {
+                            tlb_t *e = &tbl[i];
+                            if (!e->v) continue;
+                            uint32_t vpn_addr = (uint32_t)(e->vpn) << 10;
+                            uint32_t sz = 1u << (10 + e->sz * 2);
+                            if (e->sz == 3) sz = 1u << 20; /* 1MB */
+                            uint32_t mask = sz - 1;
+                            if ((tea & ~mask) != (vpn_addr & ~mask)) continue;
+                            if (use_asid && e->asid != asid) continue;
+                            {
+                                hwaddr pa = ((hwaddr)(e->ppn) << 10)
+                                            | (tea & mask);
+                                int prot = PAGE_READ;
+                                if (e->pr >= 1) prot |= PAGE_WRITE;
+                                if (e->pr >= 2) prot |= PAGE_EXEC;
+                                int mmu_idx = (env->sr & (1u << SR_MD))
+                                              ? 0 : 1;
+                                tlb_set_page(cs,
+                                    tea & ~(TARGET_PAGE_SIZE - 1),
+                                    pa & ~(TARGET_PAGE_SIZE - 1),
+                                    prot, mmu_idx, TARGET_PAGE_SIZE);
+                            }
+                            if (++dflt_total <= 40) {
+                                fprintf(stderr, "[SH4-DFLT] resolved "
+                                    "exc 0x%03x tea=0x%08x via "
+                                    "%s[%d] pc=0x%08x (#%d)\n",
+                                    exc, tea,
+                                    pass ? "shadow" : "utlb",
+                                    i, (uint32_t)env->pc, dflt_total);
+                            }
+                            cs->exception_index = -1;
+                            return;
+                        }
+                    }
+                }
+
+                /*
+                 * Could not resolve via UTLB lookup.  Clear BL and fall
+                 * through so the OS TLB miss handler can refill the entry.
+                 * Track per-tea count to detect infinite re-delivery.
+                 *
+                 * Near-NULL double faults (tea < 0x1000) are a special
+                 * case: the kernel exception handler accesses memory
+                 * through the user's r15 (stack pointer) BEFORE
+                 * switching to the kernel stack.  If the user process
+                 * had a corrupted r15 (pointing near NULL), the kernel
+                 * handler itself TLB-misses, creating an infinite
+                 * double-fault loop.  Fix: install a temporary softmmu
+                 * TLB entry mapping the NULL page to safe physical
+                 * memory so the kernel handler can proceed and deliver
+                 * SIGSEGV to the offending process.
+                 */
+                {
+                    static uint32_t last_redeliver_tea;
+                    static int redeliver_count;
+
+                    int do_skip = 0;
+                    if (tea == last_redeliver_tea) {
+                        if (++redeliver_count > 8) {
+                            do_skip = 1;
+                        }
+                    } else {
+                        last_redeliver_tea = tea;
+                        redeliver_count = 1;
+                    }
+
+                    if (do_skip) {
+                        last_redeliver_tea = 0;
+                        redeliver_count = 0;
+
+                        if (tea < 0x1000) {
+                            /*
+                             * Near-NULL: install a temporary softmmu
+                             * mapping for the NULL page → bottom of
+                             * physical RAM.  The kernel handler can
+                             * then access the user's "stack" and
+                             * discover the original fault.  Use RW so
+                             * the kernel can push to the user stack.
+                             */
+                            int mmu_idx = (env->sr & (1u << SR_MD))
+                                          ? 0 : 1;
+                            tlb_set_page(cs, 0, 0x08010000,
+                                PAGE_READ | PAGE_WRITE | PAGE_EXEC,
+                                mmu_idx, TARGET_PAGE_SIZE);
+                            if (++dflt_total <= 80) {
+                                fprintf(stderr, "[SH4-DFLT] null-page "
+                                    "assist tea=0x%08x r15=0x%08x "
+                                    "spc=0x%08x (#%d)\n",
+                                    tea, (uint32_t)env->gregs[15],
+                                    (uint32_t)env->spc, dflt_total);
+                            }
+                            env->sr &= ~(1u << SR_BL);
+                            cs->exception_index = -1;
+                            return;
+                        }
+
+                        if (++dflt_total <= 80) {
+                            fprintf(stderr, "[SH4-DFLT] skip exc 0x%03x "
+                                "pc=0x%08x tea=0x%08x spc=0x%08x (#%d)\n",
+                                exc, (uint32_t)env->pc, tea,
+                                (uint32_t)env->spc, dflt_total);
+                        }
+                        env->sr = env->ssr;
+                        env->pc = env->spc + 2;
+                        cs->exception_index = -1;
+                        return;
+                    }
+
+                    if (++dflt_total <= 80) {
+                        fprintf(stderr, "[SH4-DFLT] redeliver exc 0x%03x "
+                                "tea=0x%08x spc=0x%08x try=%d (#%d)\n",
+                                exc, tea, (uint32_t)env->spc,
+                                redeliver_count, dflt_total);
+                        if (dflt_total <= 3) {
+                            fprintf(stderr, "[SH4-DFLT]   r0=%08x r1=%08x "
+                                "r2=%08x r3=%08x\n",
+                                (uint32_t)env->gregs[0],
+                                (uint32_t)env->gregs[1],
+                                (uint32_t)env->gregs[2],
+                                (uint32_t)env->gregs[3]);
+                            fprintf(stderr, "[SH4-DFLT]   r4=%08x r5=%08x "
+                                "r6=%08x r7=%08x\n",
+                                (uint32_t)env->gregs[4],
+                                (uint32_t)env->gregs[5],
+                                (uint32_t)env->gregs[6],
+                                (uint32_t)env->gregs[7]);
+                            fprintf(stderr, "[SH4-DFLT]   r8=%08x r15=%08x "
+                                "pr=%08x pc=%08x\n",
+                                (uint32_t)env->gregs[8],
+                                (uint32_t)env->gregs[15],
+                                (uint32_t)env->pr,
+                                (uint32_t)env->pc);
+                            fprintf(stderr, "[SH4-DFLT]   sr=%08x ssr=%08x "
+                                "expevt=%03x intevt=%03x tra=%03x pteh=%08x\n",
+                                (uint32_t)cpu_read_sr(env),
+                                (uint32_t)env->ssr, (uint32_t)env->expevt,
+                                (uint32_t)env->intevt, (uint32_t)env->tra,
+                                (uint32_t)env->pteh);
+                            for (int bi = 16; bi < 24; bi++) {
+                                fprintf(stderr, " b%d=%08x", bi - 16,
+                                        (uint32_t)env->gregs[bi]);
+                            }
+                            fprintf(stderr, "\n");
+                        }
+                    }
+                    env->sr &= ~(1u << SR_BL);
+                }
+            }
+            /* Fall through to normal exception delivery */
         }
         if (do_irq && !env->in_sleep) {
             return; /* masked */
@@ -98,6 +469,14 @@ void superh_cpu_do_interrupt(CPUState *cs)
                                        (env->sr >> 4) & 0xf);
         if (irq_vector == -1) {
             return; /* masked */
+        }
+        if (irq_vector >= 0x700 && irq_vector <= 0x7e0) {
+            static int scif_del;
+            if (++scif_del <= 10)
+                fprintf(stderr, "[SH4] delivering SCIF irq 0x%03x "
+                        "pc=0x%08x sr=0x%08x (#%d)\n",
+                        irq_vector, (uint32_t)env->pc,
+                        (uint32_t)env->sr, scif_del);
         }
     }
 
@@ -359,6 +738,20 @@ static int pmb_translate(CPUSH4State *env, vaddr address, hwaddr *physical,
         }
     }
     if (!match) {
+        static int pmb_miss_count;
+        if (++pmb_miss_count <= 5) {
+            fprintf(stderr, "[PMB-MISS] addr=0x%08lx (no match among %d entries)\n",
+                    (unsigned long)address, PMB_SIZE);
+            for (i = 0; i < PMB_SIZE; i++) {
+                const pmb_t *e2 = &env->pmb[i];
+                if (e2->v || e2->vpn || e2->ppn) {
+                    fprintf(stderr, "  [%d] vpn=0x%02x ppn=0x%02x v=%d "
+                            "sz=%d c=%d ub=%d\n",
+                            i, e2->vpn, e2->ppn, e2->v, e2->sz,
+                            e2->c, e2->ub);
+                }
+            }
+        }
         return MMU_PMB_MISS;
     }
     *page_size = pmb_size(match);
@@ -623,12 +1016,21 @@ static int get_physical_address(CPUSH4State *env, hwaddr* physical,
 {
     *page_size = TARGET_PAGE_SIZE;
 
-    /* P1, P2 and P4 areas do not use translation */
+    /* P1, P2 and P4 areas do not use the TLB */
     if ((address >= 0x80000000 && address < 0xc0000000) || address >= 0xe0000000) {
         if (!(env->sr & (1u << SR_MD))
                 && (address < 0xe0000000 || address >= 0xe4000000)) {
-            /* Unauthorized access in user mode (only store queues are available) */
-            qemu_log_mask(LOG_GUEST_ERROR, "Unauthorized access\n");
+            {
+                static int unauth_count;
+                if (++unauth_count <= 5) {
+                    fprintf(stderr, "[MMU] Unauthorized %s at 0x%08lx "
+                            "SR=0x%08x MD=%d PC=0x%08x\n",
+                            access_type == MMU_DATA_STORE ? "WRITE" :
+                            access_type == MMU_DATA_LOAD ? "READ" : "EXEC",
+                            (unsigned long)address, env->sr,
+                            (env->sr >> SR_MD) & 1, (uint32_t)env->pc);
+                }
+            }
             if (access_type == MMU_DATA_LOAD) {
                 return MMU_DADDR_ERROR_READ;
             } else if (access_type == MMU_DATA_STORE) {
@@ -639,16 +1041,13 @@ static int get_physical_address(CPUSH4State *env, hwaddr* physical,
         }
         if (address >= 0x80000000 && address < 0xc0000000) {
             if (addr32_mode(env)) {
-                /* P1 and P2 go through the PMB in 32-bit mode */
                 int ret = pmb_translate(env, address, physical, page_size);
-
                 if (ret != MMU_OK) {
                     return ret;
                 }
                 *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
                 return MMU_OK;
             }
-            /* Mask upper 3 bits for P1 and P2 areas */
             *physical = address & 0x1fffffff;
         } else {
             *physical = address;
@@ -656,6 +1055,12 @@ static int get_physical_address(CPUSH4State *env, hwaddr* physical,
         *prot = PAGE_READ | PAGE_WRITE | PAGE_EXEC;
         return MMU_OK;
     }
+
+    /*
+     * P3 (0xC0000000-0xDFFFFFFF) is translated by the TLB in both 29-bit
+     * and 32-bit mode; the PMB only covers P1/P2 (software manual 7.8).
+     * QNX maps its cross-process message transfer windows at 0xD0000000+.
+     */
 
     /* If MMU is disabled, return the corresponding physical page */
     if (!(env->mmucr & MMUCR_AT)) {
@@ -827,22 +1232,63 @@ void cpu_load_tlb(CPUSH4State * env)
         exact_ldtlb_check(env, entry);
     }
 
-    /* CIC debug: UTLB trace disabled for performance */
+    {
+        static int ldtlb_count;
+        uint32_t full_va = (uint32_t)(entry->vpn) << 10;
+        uint32_t full_pa = (uint32_t)(entry->ppn) << 10;
+        if (cic_kt_window > 0) {
+            fprintf(stderr, "[KT-L] slot=%d va=0x%08x pa=0x%08x v=%d sz=%d "
+                    "pr=%d d=%d asid=%d pteh=%08x pc=0x%08x\n", n, full_va,
+                    full_pa, entry->v, entry->sz, entry->pr, entry->d,
+                    entry->asid, (uint32_t)env->pteh, (uint32_t)env->pc);
+        }
+        static int ldtlb_dev_count;
+        bool dev_pa = full_pa < 0x08000000 || full_pa >= 0x10000000;
+        if (++ldtlb_count <= 300 || (dev_pa && ++ldtlb_dev_count <= 600)) {
+            fprintf(stderr, "[LDTLB] #%d slot=%d va=0x%08x pa=0x%08x "
+                    "v=%d sz=%d pr=%d c=%d d=%d asid=%d pc=0x%08x\n",
+                    ldtlb_count, n, full_va, full_pa,
+                    entry->v, entry->sz, entry->pr, entry->c,
+                    entry->d, entry->asid, (uint32_t)env->pc);
+        }
+        if (full_pa >= 0xC0000000 && full_pa < 0xE0000000) {
+            fprintf(stderr, "[LDTLB-PCI] slot=%d va=0x%08x pa=0x%08x "
+                    "v=%d sz=%d pr=%d c=%d d=%d (#%d)\n",
+                    n, full_va, full_pa,
+                    entry->v, entry->sz, entry->pr, entry->c,
+                    entry->d, ldtlb_count);
+        }
+    }
 }
 
  void cpu_sh4_invalidate_tlb(CPUSH4State *s)
 {
     int i;
+    int valid_count = 0;
+
+    /* Save UTLB snapshot for double-fault resolution before clearing */
+    memcpy(s->utlb_shadow, s->utlb, sizeof(s->utlb));
+    s->utlb_shadow_valid = 1;
 
     /* UTLB */
     for (i = 0; i < UTLB_SIZE; i++) {
         tlb_t * entry = &s->utlb[i];
+        if (entry->v) valid_count++;
         entry->v = 0;
     }
     /* ITLB */
     for (i = 0; i < ITLB_SIZE; i++) {
         tlb_t * entry = &s->itlb[i];
         entry->v = 0;
+    }
+
+    {
+        static int ti_count;
+        if (++ti_count <= 20) {
+            fprintf(stderr, "[TLB-TI] invalidate_all #%d: cleared %d valid "
+                    "UTLB entries, pc=0x%08x\n",
+                    ti_count, valid_count, (uint32_t)s->pc);
+        }
     }
 
     tlb_flush(env_cpu(s));
@@ -1150,6 +1596,13 @@ void cpu_sh4_write_mmaped_utlb_data(CPUSH4State *s, hwaddr addr,
         }
         entry->ppn = ptel_ppn(s, mem_value);
         entry->v   = (mem_value & 0x00000100) >> 8;
+        /* Debug: trace UTLB entries mapping high physical addresses */
+        if (entry->v && (entry->ppn >= 0x300000)) {
+            fprintf(stderr, "[UTLB] idx=%d VPN=0x%08x PPN=0x%08x (phys=0x%08x) "
+                    "V=%d raw=0x%08x\n",
+                    index, entry->vpn << 10, entry->ppn,
+                    entry->ppn << 10, entry->v, mem_value);
+        }
         if (!tlb_extended_mode(s)) {
             tlb_entry_set_sz(entry, (mem_value & 0x00000080) >> 6 |
                                     (mem_value & 0x00000010) >> 4);
@@ -1279,6 +1732,19 @@ bool superh_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
     }
 
     env->tea = address;
+    {
+        static int tlb_err_count;
+        if (++tlb_err_count <= 20) {
+            fprintf(stderr, "[TLB-ERR] addr=0x%08lx ret=%d exc=? "
+                    "access=%d sr=0x%08x bl=%d md=%d "
+                    "pc=0x%08x mmucr=0x%08x\n",
+                    (unsigned long)address, ret, access_type,
+                    (uint32_t)env->sr,
+                    (int)((env->sr >> SR_BL) & 1),
+                    (int)((env->sr >> SR_MD) & 1),
+                    (uint32_t)env->pc, (uint32_t)env->mmucr);
+        }
+    }
     switch (ret) {
     case MMU_ITLB_MISS:
     case MMU_DTLB_MISS_READ:
@@ -1336,13 +1802,16 @@ uint32_t cpu_sh4_read_mmaped_pmb_addr(CPUSH4State *s, hwaddr addr)
 void cpu_sh4_write_mmaped_pmb_addr(CPUSH4State *s, hwaddr addr,
                                    uint32_t mem_value)
 {
-    pmb_t *e = &s->pmb[(addr >> 8) & 0xf];
+    int idx = (addr >> 8) & 0xf;
+    pmb_t *e = &s->pmb[idx];
 
     if (e->v) {
         pmb_flush_entry(s, e);
     }
     e->vpn = mem_value >> 24;
     e->v = (mem_value >> 8) & 1;
+    fprintf(stderr, "[PMB] addr[%d] <= 0x%08x (VPN=0x%02x V=%d)\n",
+            idx, mem_value, e->vpn, e->v);
 }
 
 uint32_t cpu_sh4_read_mmaped_pmb_data(CPUSH4State *s, hwaddr addr)
@@ -1356,7 +1825,8 @@ uint32_t cpu_sh4_read_mmaped_pmb_data(CPUSH4State *s, hwaddr addr)
 void cpu_sh4_write_mmaped_pmb_data(CPUSH4State *s, hwaddr addr,
                                    uint32_t mem_value)
 {
-    pmb_t *e = &s->pmb[(addr >> 8) & 0xf];
+    int idx = (addr >> 8) & 0xf;
+    pmb_t *e = &s->pmb[idx];
 
     if (e->v) {
         pmb_flush_entry(s, e);
@@ -1367,6 +1837,9 @@ void cpu_sh4_write_mmaped_pmb_data(CPUSH4State *s, hwaddr addr,
     e->sz = ((mem_value >> 6) & 2) | ((mem_value >> 4) & 1);
     e->c = (mem_value >> 3) & 1;
     e->wt = mem_value & 1;
+    fprintf(stderr, "[PMB] data[%d] <= 0x%08x (PPN=0x%02x V=%d SZ=%d "
+            "C=%d UB=%d WT=%d)\n",
+            idx, mem_value, e->ppn, e->v, e->sz, e->c, e->ub, e->wt);
 }
 
 /* PASCR (7.8.6): SE bit 31, UB bits 7:0. Changing SE remaps everything. */
@@ -1374,6 +1847,8 @@ void cpu_sh4_write_pascr(CPUSH4State *s, uint32_t value)
 {
     value &= PASCR_SE | 0xff;
     if ((s->pascr ^ value) & PASCR_SE) {
+        fprintf(stderr, "[PASCR] SE %d → %d (flushing TLB)\n",
+                (s->pascr >> 31) & 1, (value >> 31) & 1);
         tlb_flush(env_cpu(s));
     }
     s->pascr = value;
