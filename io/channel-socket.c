@@ -581,6 +581,31 @@ static ssize_t qio_channel_socket_readv(QIOChannel *ioc,
 
  retry:
     ret = recvmsg(sioc->fd, &msg, sflags);
+    {
+        static int rmsg_trace;
+        if (++rmsg_trace <= 5) {
+            int saved_errno = errno;
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            getsockopt(sioc->fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len);
+            int fl = fcntl(sioc->fd, F_GETFL);
+            /* If recvmsg returned 0, do a raw recv to double-check */
+            if (ret == 0) {
+                char probe[1];
+                ssize_t probe_ret = recv(sioc->fd, probe, 1, MSG_PEEK | MSG_DONTWAIT);
+                int probe_errno = errno;
+                fprintf(stderr, "[QIO] recvmsg fd=%d ret=0 PROBE: recv(PEEK)=%zd errno=%d(%s) "
+                        "nonblock=%d so_err=%d\n",
+                        sioc->fd, probe_ret, probe_errno,
+                        probe_errno == EAGAIN ? "EAGAIN" : "other",
+                        !!(fl & O_NONBLOCK), so_err);
+            } else {
+                fprintf(stderr, "[QIO] recvmsg fd=%d ret=%zd errno=%d nonblock=%d\n",
+                        sioc->fd, ret, saved_errno, !!(fl & O_NONBLOCK));
+            }
+            errno = saved_errno;
+        }
+    }
     if (ret < 0) {
         if (errno == EAGAIN) {
             return QIO_CHANNEL_ERR_BLOCK;

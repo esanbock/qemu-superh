@@ -144,14 +144,20 @@ static void sh_serial_write(void *opaque, hwaddr offs,
         }
         return;
     case 0x0c: /* FTDR / TDR */
-        /* CIC debug: TX trace disabled for performance */
         if (qemu_chr_fe_backend_connected(&s->chr)) {
             ch = val;
-            /*
-             * XXX this blocks entire thread. Rewrite to use
-             * qemu_chr_fe_write and background I/O callbacks
-             */
-            qemu_chr_fe_write_all(&s->chr, &ch, 1);
+            int ret = qemu_chr_fe_write_all(&s->chr, &ch, 1);
+            {
+                static int wr_ok, wr_fail;
+                if (ret > 0) wr_ok++;
+                else wr_fail++;
+                if ((wr_ok + wr_fail) <= 5 || ((wr_ok + wr_fail) % 100 == 0)
+                    || (ret > 0 && wr_ok <= 3)) {
+                    fprintf(stderr, "[SCIF] wr '%c' ret=%d (ok=%d fail=%d)\n",
+                            (ch >= 0x20 && ch < 0x7f) ? ch : '.',
+                            ret, wr_ok, wr_fail);
+                }
+            }
         }
         s->dr = val;
         s->flags &= ~(SH_SERIAL_FLAG_TDE | SH_SERIAL_FLAG_TEND);
@@ -336,6 +342,15 @@ static uint64_t sh_serial_read(void *opaque, hwaddr offs,
                 if (s->rx_cnt < s->rtrg) {
                     s->flags &= ~SH_SERIAL_FLAG_RDF;
                 }
+                {
+                    static int frdr_count;
+                    if (++frdr_count <= 10)
+                        fprintf(stderr, "[SCIF] FRDR read: 0x%02x '%c' "
+                                "rx_cnt=%d (#%d)\n",
+                                ret,
+                                (ret >= 0x20 && ret < 0x7f) ? ret : '.',
+                                s->rx_cnt, frdr_count);
+                }
             }
             break;
         case 0x18:
@@ -384,6 +399,10 @@ static uint64_t sh_serial_read(void *opaque, hwaddr offs,
 static int sh_serial_can_receive(SHSerialState *s)
 {
     if (!(s->scr & (1 << 4))) {
+        static int re_off_count;
+        if (++re_off_count <= 5)
+            fprintf(stderr, "[SCIF] can_receive: RE=0, rejecting (#%d)\n",
+                    re_off_count);
         return 0;
     }
     return SH_RX_FIFO_LENGTH - s->rx_cnt;
@@ -410,7 +429,13 @@ static void sh_serial_timeout_int(void *opaque)
     if (s->rx_cnt == 0) {
         return;
     }
-    /* RX timeout trace disabled */
+    {
+        static int to_count;
+        if (++to_count <= 10)
+            fprintf(stderr, "[SCIF] timeout_int: rx_cnt=%d scr=0x%02x "
+                    "rxi=%p (#%d)\n",
+                    s->rx_cnt, s->scr, s->rxi, to_count);
+    }
     s->flags |= SH_SERIAL_FLAG_DR;
     if (s->scr & (1 << 6) && s->rxi) {
         qemu_set_irq(s->rxi, 1);
@@ -420,7 +445,15 @@ static void sh_serial_timeout_int(void *opaque)
 static void sh_serial_receive1(void *opaque, const uint8_t *buf, int size)
 {
     SHSerialState *s = opaque;
-    /* RX trace disabled for performance */
+    {
+        static int rx_count;
+        if (++rx_count <= 10)
+            fprintf(stderr, "[SCIF] receive1: %d bytes, first=0x%02x '%c' "
+                    "scr=0x%02x rx_cnt=%d (#%d)\n",
+                    size, buf[0],
+                    (buf[0] >= 0x20 && buf[0] < 0x7f) ? buf[0] : '.',
+                    s->scr, s->rx_cnt, rx_count);
+    }
 
     if (s->feat & SH_SERIAL_FEAT_SCIF) {
         int i;
@@ -433,7 +466,12 @@ static void sh_serial_receive1(void *opaque, const uint8_t *buf, int size)
             if (s->rx_cnt >= s->rtrg) {
                 s->flags |= SH_SERIAL_FLAG_RDF;
                 if (s->scr & (1 << 6) && s->rxi) {
-                    /* RXI trace disabled */
+                    {
+                        static int rxi_count;
+                        if (++rxi_count <= 5)
+                            fprintf(stderr, "[SCIF] RXI: cnt=%d rtrg=%d (#%d)\n",
+                                    s->rx_cnt, s->rtrg, rxi_count);
+                    }
                     timer_del(&s->fifo_timeout_timer);
                     qemu_set_irq(s->rxi, 1);
                 }

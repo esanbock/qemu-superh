@@ -44,6 +44,7 @@ static char *qemu_chr_compute_filename(SocketChardev *s);
 
 static void tcp_chr_change_state(SocketChardev *s, TCPChardevState state)
 {
+    fprintf(stderr, "[CHARDEV] state %d -> %d\n", s->state, state);
     switch (state) {
     case TCP_CHARDEV_STATE_DISCONNECTED:
         break;
@@ -128,6 +129,8 @@ static int tcp_chr_write(Chardev *chr, const uint8_t *buf, int len)
         if (ret < 0 && errno != EAGAIN) {
             if (tcp_chr_read_poll(chr) <= 0) {
                 /* Perform disconnect and return error. */
+                fprintf(stderr, "[CHARDEV] write fail disconnect: ret=%d errno=%d\n",
+                        ret, errno);
                 trace_chr_socket_poll_err(chr, chr->label);
                 tcp_chr_disconnect_locked(chr);
             } /* else let the read handler finish it properly */
@@ -135,7 +138,11 @@ static int tcp_chr_write(Chardev *chr, const uint8_t *buf, int len)
 
         return ret;
     } else {
-        /* Indicate an error. */
+        static int wr_err_cnt;
+        if (++wr_err_cnt <= 3) {
+            fprintf(stderr, "[CHARDEV] tcp_chr_write: state=%d (not CONNECTED), returning -1\n",
+                    s->state);
+        }
         errno = EIO;
         return -1;
     }
@@ -293,6 +300,19 @@ static ssize_t tcp_chr_recv(Chardev *chr, char *buf, size_t len)
                                      NULL, NULL,
                                      0, &err);
     }
+    {
+        static int recv_trace;
+        if (++recv_trace <= 5) {
+            QIOChannelSocket *sioc = QIO_CHANNEL_SOCKET(s->ioc);
+            int fd = sioc->fd;
+            struct stat st;
+            fstat(fd, &st);
+            fprintf(stderr, "[CHARDEV] tcp_chr_recv: ret=%d errno=%d len=%zu fd=%d "
+                    "mode=0%o err=%s\n",
+                    ret, errno, len, fd, st.st_mode & S_IFMT,
+                    err ? error_get_pretty(err) : "none");
+        }
+    }
 
     if (msgfds_num) {
         /*
@@ -356,6 +376,8 @@ static void tcp_chr_free_connection(Chardev *chr)
 {
     SocketChardev *s = SOCKET_CHARDEV(chr);
     int i;
+    fprintf(stderr, "[CHARDEV] tcp_chr_free_connection: state=%d ioc=%p sioc=%p\n",
+            s->state, (void*)s->ioc, (void*)s->sioc);
 
     if (s->read_msgfds_num) {
         for (i = 0; i < s->read_msgfds_num; i++) {
@@ -462,6 +484,8 @@ static void tcp_chr_disconnect_locked(Chardev *chr)
     SocketChardev *s = SOCKET_CHARDEV(chr);
     bool emit_close = s->state == TCP_CHARDEV_STATE_CONNECTED;
 
+    fprintf(stderr, "[CHARDEV] disconnect_locked: state=%d emit_close=%d\n",
+            s->state, emit_close);
     trace_chr_socket_disconnect(chr, chr->label);
     tcp_chr_free_connection(chr);
 
@@ -491,6 +515,19 @@ static gboolean tcp_chr_read(QIOChannel *chan, GIOCondition cond, void *opaque)
     QEMU_UNINITIALIZED uint8_t buf[CHR_READ_BUF_LEN];
     int len, size;
 
+    {
+        static int read_entry;
+        if (++read_entry <= 5) {
+            int fd = s->sioc ? s->sioc->fd : -1;
+            char probe[1];
+            ssize_t pr = (fd >= 0) ? recv(fd, probe, 1, MSG_PEEK | MSG_DONTWAIT) : -99;
+            int pr_errno = errno;
+            fprintf(stderr, "[CHARDEV] tcp_chr_read entry: cond=0x%x fd=%d "
+                    "probe=%zd(e=%d) state=%d max_size=%d\n",
+                    cond, fd, pr, pr_errno, s->state, s->max_size);
+        }
+    }
+
     if ((s->state != TCP_CHARDEV_STATE_CONNECTED) ||
         s->max_size <= 0) {
         return TRUE;
@@ -502,6 +539,10 @@ static gboolean tcp_chr_read(QIOChannel *chan, GIOCondition cond, void *opaque)
     size = tcp_chr_recv(chr, (void *)buf, len);
     if (size == 0 || (size == -1 && errno != EAGAIN)) {
         /* connection closed */
+        fprintf(stderr, "[CHARDEV] tcp_chr_read: disconnect! size=%d errno=%d "
+                "max_size=%d len=%d state=%d\n",
+                size, errno, s->max_size, len,
+                s->state);
         tcp_chr_disconnect(chr);
     } else if (size > 0) {
         if (s->do_telnetopt) {
@@ -520,6 +561,7 @@ static gboolean tcp_chr_hup(QIOChannel *channel,
                                void *opaque)
 {
     Chardev *chr = CHARDEV(opaque);
+    fprintf(stderr, "[CHARDEV] tcp_chr_hup! cond=%d\n", cond);
     trace_chr_socket_hangup(chr, chr->label);
     tcp_chr_disconnect(chr);
     return G_SOURCE_REMOVE;
@@ -961,9 +1003,20 @@ static void tcp_chr_accept(QIONetListener *listener,
     Chardev *chr = CHARDEV(opaque);
     SocketChardev *s = SOCKET_CHARDEV(chr);
 
+    fprintf(stderr, "[CHARDEV] tcp_chr_accept called! state=%d cioc_fd=%d\n",
+            s->state, cioc->fd);
     tcp_chr_change_state(s, TCP_CHARDEV_STATE_CONNECTING);
     tcp_chr_set_client_ioc_name(chr, cioc);
     tcp_chr_new_client(chr, cioc);
+    {
+        QIOChannelSocket *post_sioc = s->sioc;
+        if (post_sioc) {
+            char probe[1];
+            ssize_t pr = recv(post_sioc->fd, probe, 1, MSG_PEEK | MSG_DONTWAIT);
+            fprintf(stderr, "[CHARDEV] post-accept: ioc_fd=%d probe=%zd errno=%d\n",
+                    post_sioc->fd, pr, errno);
+        }
+    }
 }
 
 
@@ -1089,6 +1142,8 @@ static void char_socket_finalize(Object *obj)
     Chardev *chr = CHARDEV(obj);
     SocketChardev *s = SOCKET_CHARDEV(obj);
 
+    fprintf(stderr, "[CHARDEV] char_socket_finalize! state=%d sioc=%p\n",
+            s->state, (void*)s->sioc);
     tcp_chr_free_connection(chr);
     tcp_chr_reconn_timer_cancel(s);
     qapi_free_SocketAddress(s->addr);
