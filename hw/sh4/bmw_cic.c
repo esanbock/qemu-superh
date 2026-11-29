@@ -54,7 +54,8 @@
 
 #define FRQCR0              0xffc80000
 #define FRQMR1              0xffc80014
-#define FRQMR1_MODE16       0x12252448
+/* clock mode 16 as the CIC's dev-nvram expects to read it back */
+#define FRQMR1_MODE16       0x122524f8
 #define PCLK_HZ             50000000
 
 #define TYPE_BMW_CIC_MACHINE MACHINE_TYPE_NAME("bmw-cic")
@@ -618,6 +619,15 @@ static void cic_init(MachineState *machine)
                     }
                 }
 
+                /*
+                 * With everything running the shell (priority 10) gets no
+                 * CPU time; CIC_SH_PRIO=<n> starts it round-robin at n.
+                 */
+                if (getenv("CIC_SH_PRIO")) {
+                    sh_entry[5] |= 0x04;
+                    sh_entry[8] = 2;
+                    sh_entry[9] = atoi(getenv("CIC_SH_PRIO"));
+                }
                 memcpy(w, sh_entry, sizeof(sh_entry));
                 w += sizeof(sh_entry);
 
