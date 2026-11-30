@@ -64,6 +64,10 @@ struct CarmineState {
     MemoryRegion regs;
 
     uint32_t    *reg_store;
+    /* I2C master and the video decoder behind it */
+    bool        i2c_busy, i2c_read, i2c_first;
+    uint8_t     i2c_bsr, i2c_bcr, i2c_dar;
+    uint8_t     vdec_reg[256], vdec_sub;
 
     uint32_t    *shadow;        /* composed 800x480 XRGB picture */
     bool        surface_set;
@@ -158,12 +162,84 @@ static void carmine_fifo_write(CarmineState *s, uint32_t val)
 /*  Register access                                                    */
 /* ------------------------------------------------------------------ */
 
+/*
+ * I2C master at register offset 0x500000 (byte registers, as devg-carmine's
+ * carmine_i2c_* routines use them):
+ *
+ *   +0x00 BSR  status: bit 4 no acknowledge, bit 5 arbitration lost
+ *   +0x04 BCR  control: bit 4 master (start, or continue with the next
+ *              byte), bit 5 repeated start, bit 0 byte done, bit 7 bus
+ *              error; writing 0 sends the stop
+ *   +0x08 CCR  clock
+ *   +0x10 DAR  data: address or data byte to send, received byte
+ *
+ * The CIC has an ADV7180 video decoder on this bus at address 0x40
+ * (dev-videoctrl, /etc/videoctrl-L6.cfg).  It is modelled as a register
+ * file with the ident register set and no video signal locked.
+ */
+#define CARMINE_I2C_REG         0x500000
+#define CARMINE_I2C_BSR         0x00
+#define CARMINE_I2C_BCR         0x04
+#define CARMINE_I2C_DAR         0x10
+#define I2C_BSR_NACK            0x10
+#define I2C_BCR_INT             0x01
+#define I2C_BCR_MSS             0x10
+#define I2C_BCR_SCC             0x20
+#define ADV7180_I2C_ADDR        0x40
+#define ADV7180_REG_IDENT       0x11
+#define ADV7180_IDENT           0x1c
+
+static void carmine_i2c_bcr_write(CarmineState *s, uint8_t val)
+{
+    bool ack = true;
+
+    if (!(val & I2C_BCR_MSS)) {
+        s->i2c_busy = false;                    /* stop */
+        s->i2c_bcr = 0;
+        return;
+    }
+    if (!s->i2c_busy || (val & I2C_BCR_SCC)) {
+        /* (repeated) start: the data register holds address and R/W */
+        s->i2c_busy = true;
+        s->i2c_read = s->i2c_dar & 1;
+        s->i2c_first = true;
+        ack = (s->i2c_dar & ~1) == ADV7180_I2C_ADDR;
+        fprintf(stderr, "[Carmine-I2C] start 0x%02x %s%s\n", s->i2c_dar & ~1,
+                s->i2c_read ? "read" : "write", ack ? "" : " (no device)");
+    } else if (s->i2c_read) {
+        s->i2c_dar = s->vdec_reg[s->vdec_sub];
+        fprintf(stderr, "[Carmine-I2C] read reg 0x%02x => 0x%02x\n",
+                s->vdec_sub, s->i2c_dar);
+        s->vdec_sub++;
+    } else if (s->i2c_first) {
+        s->vdec_sub = s->i2c_dar;               /* register address */
+        s->i2c_first = false;
+    } else {
+        fprintf(stderr, "[Carmine-I2C] write reg 0x%02x <= 0x%02x\n",
+                s->vdec_sub, s->i2c_dar);
+        if (s->vdec_sub != ADV7180_REG_IDENT) {
+            s->vdec_reg[s->vdec_sub] = s->i2c_dar;
+        }
+        s->vdec_sub++;
+    }
+    s->i2c_bsr = ack ? 0 : I2C_BSR_NACK;
+    s->i2c_bcr = I2C_BCR_MSS | I2C_BCR_INT;
+}
+
 static uint64_t carmine_reg_read(void *opaque, hwaddr addr, unsigned size)
 {
     CarmineState *s = opaque;
     uint32_t off = addr & (CARMINE_REG_SIZE - 1) & ~3u;
     uint32_t val = s->reg_store[off >> 2];
     static int rd_count;
+
+    if ((off & ~0xff) == CARMINE_I2C_REG) {
+        switch (off - CARMINE_I2C_REG) {
+        case CARMINE_I2C_BSR:   return s->i2c_bsr;
+        case CARMINE_I2C_BCR:   return s->i2c_bcr;
+        case CARMINE_I2C_DAR:   return s->i2c_dar;
+        }
+    }
 
     if (off == CARMINE_GRAPH_REG + 0x28000) {
         /*
@@ -214,6 +290,13 @@ static void carmine_reg_write(void *opaque, hwaddr addr,
     if (++wr_count <= 6000) {
         fprintf(stderr, "[Carmine] W%u 0x%06x <= 0x%08x\n", size,
                 (uint32_t)addr, (uint32_t)val);
+    }
+    if (off == CARMINE_I2C_REG + CARMINE_I2C_DAR) {
+        s->i2c_dar = val;
+        return;
+    } else if (off == CARMINE_I2C_REG + CARMINE_I2C_BCR) {
+        carmine_i2c_bcr_write(s, val);
+        return;
     }
     if (off == CARMINE_CTL_INT_STATUS) {
         s->reg_store[off >> 2] &= ~(((uint32_t)val << shift) & mask);
@@ -428,6 +511,7 @@ static void carmine_realize(PCIDevice *dev, Error **errp)
     pci_set_byte(&dev->config[PCI_REVISION_ID], 0x01);
     pci_set_byte(&dev->config[PCI_INTERRUPT_PIN], 1);  /* INTA# */
     s->reg_store = g_malloc0(CARMINE_REG_SIZE);
+    s->vdec_reg[ADV7180_REG_IDENT] = ADV7180_IDENT;
     s->shadow = g_malloc0(CARMINE_STRIDE * CARMINE_HEIGHT);
     pci_register_bar(dev, CARMINE_MEMORY_BAR, PCI_BASE_ADDRESS_SPACE_MEMORY,
                      &s->vram);
