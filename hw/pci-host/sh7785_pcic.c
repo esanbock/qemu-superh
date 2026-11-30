@@ -154,6 +154,11 @@ static void pcic_update_dma(SH7785PCICState *s)
                           " a prohibited setting\n", i, lsr);
             continue;
         }
+        if (getenv("PCIC_DMA_DEBUG")) {
+            fprintf(stderr, "[PCIC] DMA window %d: PCI 0x%08x size 0x%08x -> "
+                    "local 0x%08x (LSR 0x%08x LAR 0x%08x)\n", i, base, size,
+                    local, lsr, s->lar[i]);
+        }
         memory_region_set_size(&s->dma_win[i], size);
         memory_region_set_alias_offset(&s->dma_win[i], local);
         memory_region_add_subregion_overlap(&s->dma_root, base,

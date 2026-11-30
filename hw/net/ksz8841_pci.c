@@ -1,0 +1,492 @@
+/*
+ * Micrel KSZ8841-PMQL: PCI Ethernet controller with one 10/100 PHY
+ *
+ * Register layout as in the public Micrel data sheet and the Linux
+ * ksz884x driver:
+ *
+ *   0x000 MDTXC  transmit control        0x004 MDRXC  receive control
+ *   0x008 MDTSC  transmit start demand   0x00c MDRSC  receive start demand
+ *   0x010 TDLB   transmit descriptors    0x014 RDLB   receive descriptors
+ *   0x020 MTR    multicast hash table (8 bytes)
+ *   0x028 INTEN  interrupt enable        0x02c INTST  status, write 1 clears
+ *   0x200 MARL   station address, last byte first
+ *   0x216 GCR    bit 0 software reset
+ *   0x400 SIDER  chip ID 0x881x, bit 0 start
+ *   0x4d0 ...    PHY registers (control, status, IDs, advertisement, partner)
+ *   0x514 P1SR   port status: link, speed, duplex
+ *
+ * A descriptor is four little-endian words: status (bit 31 = owned by the
+ * chip), buffer control (size in bits 10:0, ring end, segment flags),
+ * buffer address, next descriptor.  Received frames carry the four FCS
+ * bytes in their length.
+ *
+ * The link is always up at 100 Mbit/s full duplex.  Not modelled: the
+ * multicast hash (all multicast frames pass if any multicast reception is
+ * on), checksum offload, wake-up frames, the serial EEPROM.
+ *
+ * On boards that do not route INTA# through the PCI host bridge the
+ * interrupt is also available as the device's GPIO output 0.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/module.h"
+#include "qemu/bswap.h"
+#include "hw/pci/pci_device.h"
+#include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
+#include "net/net.h"
+#include "net/eth.h"
+#include "qom/object.h"
+
+#define TYPE_KSZ8841_PCI "ksz8841-pci"
+OBJECT_DECLARE_SIMPLE_TYPE(KSZ8841State, KSZ8841_PCI)
+
+#define KSZ_REG_SIZE        0x800
+
+#define KS_DMA_TX_CTRL      0x000
+#define KS_DMA_RX_CTRL      0x004
+#define KS_DMA_TX_START     0x008
+#define KS_DMA_RX_START     0x00c
+#define KS_DMA_TX_ADDR      0x010
+#define KS_DMA_RX_ADDR      0x014
+#define KS_INT_ENABLE       0x028
+#define KS_INT_STATUS       0x02c
+#define KS_MAC_ADDR         0x200
+#define KS_MEM_INFO         0x214
+#define KS_GLOBAL_CTRL      0x216
+#define KS_CHIP_ID          0x400
+#define KS_P1MBCR           0x4d0
+#define KS_P1MBSR           0x4d2
+#define KS_PHY1ILR          0x4d4
+#define KS_PHY1IHR          0x4d6
+#define KS_P1ANAR           0x4d8
+#define KS_P1ANLPR          0x4da
+#define KS_P1SR             0x514
+
+#define DMA_ENABLE          0x00000001
+#define DMA_RX_MULTICAST    0x00000002
+#define DMA_RX_PROMISCUOUS  0x00000004
+#define DMA_RX_UNICAST      0x00000010
+#define DMA_RX_ALL_MULTI    0x00000020
+#define DMA_RX_BROADCAST    0x00000040
+
+#define INT_RX_STOPPED      0x02000000
+#define INT_TX_STOPPED      0x04000000
+#define INT_TX_EMPTY        0x10000000
+#define INT_RX              0x20000000
+#define INT_TX              0x40000000
+#define INT_PHY             0x80000000
+
+#define DESC_OWN            0x80000000
+#define DESC_RX_FIRST       0x40000000
+#define DESC_RX_LAST        0x20000000
+#define DESC_RX_MULTICAST   0x01000000
+#define DESC_TX_INTR        0x80000000
+#define DESC_TX_FIRST       0x40000000
+#define DESC_TX_LAST        0x20000000
+#define DESC_END_OF_RING    0x02000000
+#define DESC_SIZE_MASK      0x000007ff
+
+#define KSZ_MAX_FRAME       2048
+
+struct KSZ8841State {
+    PCIDevice dev;
+
+    MemoryRegion mmio;
+    NICState *nic;
+    NICConf conf;
+    qemu_irq irq;               /* optional board interrupt line */
+
+    uint8_t reg[KSZ_REG_SIZE];
+    uint32_t tx_cur, rx_cur;    /* current descriptor addresses */
+    bool rx_stopped;
+    uint8_t tx_frame[KSZ_MAX_FRAME];
+    unsigned tx_len;
+};
+
+/* KSZ8841_DEBUG=1 in the environment logs register writes and frames */
+static int ksz_debug = -1;
+#define KSZ_DPRINTF(...) do { \
+        if (ksz_debug < 0) { ksz_debug = getenv("KSZ8841_DEBUG") ? 1 : 0; } \
+        if (ksz_debug) { fprintf(stderr, "[KSZ] " __VA_ARGS__); } \
+    } while (0)
+
+static uint32_t ksz_r32(KSZ8841State *s, unsigned off)
+{
+    return ldl_le_p(s->reg + off);
+}
+
+static void ksz_update_irq(KSZ8841State *s)
+{
+    int level = (ksz_r32(s, KS_INT_STATUS) & ksz_r32(s, KS_INT_ENABLE)) != 0;
+
+    if (s->irq) {
+        qemu_set_irq(s->irq, level);    /* the board routes it itself */
+    } else {
+        pci_set_irq(&s->dev, level);
+    }
+}
+
+static void ksz_raise(KSZ8841State *s, uint32_t bits)
+{
+    stl_le_p(s->reg + KS_INT_STATUS, ksz_r32(s, KS_INT_STATUS) | bits);
+    ksz_update_irq(s);
+}
+
+static void ksz_soft_reset(KSZ8841State *s)
+{
+    int i;
+
+    memset(s->reg, 0, 0x200);
+    memset(s->reg + 0x210, 0, KSZ_REG_SIZE - 0x210);
+    for (i = 0; i < 6; i++) {
+        s->reg[KS_MAC_ADDR + i] = s->conf.macaddr.a[5 - i];
+    }
+    stw_le_p(s->reg + KS_MEM_INFO, 0x1010);     /* memory self tests done */
+    stw_le_p(s->reg + KS_CHIP_ID, 0x8812);      /* KSZ8841, revision 1 */
+    stw_le_p(s->reg + KS_P1MBCR, 0x3100);       /* autoneg, 100 Mbit, FD */
+    stw_le_p(s->reg + KS_P1MBSR, 0x782d);       /* link up, autoneg done */
+    stw_le_p(s->reg + KS_PHY1ILR, 0x1430);
+    stw_le_p(s->reg + KS_PHY1IHR, 0x0022);
+    stw_le_p(s->reg + KS_P1ANAR, 0x05e1);
+    stw_le_p(s->reg + KS_P1ANLPR, 0x45e1);
+    stw_le_p(s->reg + KS_P1SR, 0x066f);         /* link good, 100 Mbit, FD */
+    s->tx_cur = s->rx_cur = 0;
+    s->rx_stopped = false;
+    s->tx_len = 0;
+    ksz_update_irq(s);
+}
+
+/* Address of the descriptor after the one at @cur */
+static uint32_t ksz_next_desc(uint32_t cur, uint32_t base, const uint32_t *d)
+{
+    if (d[1] & DESC_END_OF_RING) {
+        return base;
+    }
+    return d[3] ? d[3] & ~3u : cur + 16;
+}
+
+static bool ksz_read_desc(KSZ8841State *s, uint32_t addr, uint32_t *d)
+{
+    uint32_t raw[4];
+    int i;
+
+    if (!addr || pci_dma_read(&s->dev, addr, raw, sizeof(raw)) != MEMTX_OK) {
+        return false;
+    }
+    for (i = 0; i < 4; i++) {
+        d[i] = le32_to_cpu(raw[i]);
+    }
+    return true;
+}
+
+static void ksz_write_status(KSZ8841State *s, uint32_t addr, uint32_t status)
+{
+    uint32_t v = cpu_to_le32(status);
+
+    pci_dma_write(&s->dev, addr, &v, sizeof(v));
+}
+
+static void ksz_transmit(KSZ8841State *s)
+{
+    uint32_t base = ksz_r32(s, KS_DMA_TX_ADDR) & ~3u;
+    uint32_t d[4];
+    int limit = 4096;
+
+    if (!(ksz_r32(s, KS_DMA_TX_CTRL) & DMA_ENABLE)) {
+        return;
+    }
+    KSZ_DPRINTF("tx start: cur %08x base %08x\n", s->tx_cur, base);
+    while (limit-- && ksz_read_desc(s, s->tx_cur, d) && (d[0] & DESC_OWN)) {
+        unsigned n = d[1] & DESC_SIZE_MASK;
+
+        KSZ_DPRINTF("tx desc %08x: %08x %08x %08x %08x\n", s->tx_cur,
+                    d[0], d[1], d[2], d[3]);
+
+        if (d[1] & DESC_TX_FIRST) {
+            s->tx_len = 0;
+        }
+        if (s->tx_len + n <= sizeof(s->tx_frame)) {
+            pci_dma_read(&s->dev, d[2], s->tx_frame + s->tx_len, n);
+            s->tx_len += n;
+        }
+        if (d[1] & DESC_TX_LAST) {
+            if (s->tx_len) {
+                qemu_send_packet(qemu_get_queue(s->nic), s->tx_frame,
+                                 s->tx_len);
+            }
+            s->tx_len = 0;
+            ksz_raise(s, INT_TX);
+        }
+        ksz_write_status(s, s->tx_cur, d[0] & ~DESC_OWN);
+        s->tx_cur = ksz_next_desc(s->tx_cur, base, d);
+    }
+}
+
+static bool ksz_can_receive(NetClientState *nc)
+{
+    KSZ8841State *s = qemu_get_nic_opaque(nc);
+    uint32_t d[4];
+
+    if (!(ksz_r32(s, KS_DMA_RX_CTRL) & DMA_ENABLE) || !s->rx_cur) {
+        return false;
+    }
+    /*
+     * After the ring ran out we set rx_stopped and told the driver (the
+     * INT_RX_STOPPED interrupt).  The driver recycles descriptors in place
+     * rather than always rewriting the DMA registers, so resume as soon as
+     * the descriptor at the current position is owned by the chip again,
+     * without waiting for a register write.
+     */
+    if (s->rx_stopped) {
+        if (ksz_read_desc(s, s->rx_cur, d) && (d[0] & DESC_OWN)) {
+            s->rx_stopped = false;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ksz_accept(KSZ8841State *s, const uint8_t *buf)
+{
+    uint32_t ctrl = ksz_r32(s, KS_DMA_RX_CTRL);
+    int i;
+
+    if (ctrl & DMA_RX_PROMISCUOUS) {
+        return true;
+    }
+    if (is_broadcast_ether_addr(buf)) {
+        return ctrl & DMA_RX_BROADCAST;
+    }
+    if (is_multicast_ether_addr(buf)) {
+        return ctrl & (DMA_RX_MULTICAST | DMA_RX_ALL_MULTI);
+    }
+    if (!(ctrl & DMA_RX_UNICAST)) {
+        return false;
+    }
+    for (i = 0; i < 6; i++) {
+        if (buf[i] != s->reg[KS_MAC_ADDR + 5 - i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
+                           size_t size)
+{
+    KSZ8841State *s = qemu_get_nic_opaque(nc);
+    uint32_t base = ksz_r32(s, KS_DMA_RX_ADDR) & ~3u;
+    uint8_t frame[KSZ_MAX_FRAME];
+    uint32_t d[4], first = DESC_RX_FIRST;
+    size_t len, done = 0;
+
+    KSZ_DPRINTF("rx frame %zu bytes, ctrl %08x cur %08x stopped %d\n", size,
+                ksz_r32(s, KS_DMA_RX_CTRL), s->rx_cur, s->rx_stopped);
+    if (!ksz_can_receive(nc)) {
+        return 0;
+    }
+    if (size < 6 || size > sizeof(frame) - 4 || !ksz_accept(s, buf)) {
+        return size;
+    }
+    /* pad to the minimum frame and append room for the FCS */
+    memset(frame, 0, sizeof(frame));
+    memcpy(frame, buf, size);
+    len = MAX(size, (size_t)60) + 4;
+
+    while (done < len) {
+        unsigned n;
+
+        if (!ksz_read_desc(s, s->rx_cur, d) || !(d[0] & DESC_OWN)) {
+            KSZ_DPRINTF("rx desc %08x not available: %08x %08x\n",
+                        s->rx_cur, d[0], d[1]);
+            /* out of descriptors: the driver restarts reception */
+            s->rx_stopped = true;
+            ksz_raise(s, INT_RX_STOPPED);
+            return done ? size : 0;
+        }
+        n = MIN(len - done, (size_t)(d[1] & DESC_SIZE_MASK));
+        pci_dma_write(&s->dev, d[2], frame + done, n);
+        done += n;
+        ksz_write_status(s, s->rx_cur,
+                         first | (done == len ? DESC_RX_LAST | len : 0) |
+                         (is_multicast_ether_addr(buf) ? DESC_RX_MULTICAST
+                                                       : 0));
+        first = 0;
+        s->rx_cur = ksz_next_desc(s->rx_cur, base, d);
+        if (!n && done < len) {
+            break;      /* a descriptor without a buffer */
+        }
+    }
+    ksz_raise(s, INT_RX);
+    return size;
+}
+
+static uint64_t ksz_mmio_read(void *opaque, hwaddr addr, unsigned size)
+{
+    KSZ8841State *s = opaque;
+
+    if (addr + size > KSZ_REG_SIZE) {
+        return 0;
+    }
+    switch (size) {
+    case 1:  return s->reg[addr];
+    case 2:  return lduw_le_p(s->reg + addr);
+    default: return ldl_le_p(s->reg + addr);
+    }
+}
+
+static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
+                           unsigned size)
+{
+    KSZ8841State *s = opaque;
+    hwaddr reg = addr & ~3u;
+
+    if (addr + size > KSZ_REG_SIZE) {
+        return;
+    }
+    KSZ_DPRINTF("W%u %03x <= %08x\n", size, (unsigned)addr, (unsigned)val);
+    if (reg == KS_INT_STATUS) {
+        /* write 1 to clear */
+        uint32_t clear = (uint32_t)val << ((addr & 3) * 8);
+
+        stl_le_p(s->reg + reg, ksz_r32(s, reg) & ~clear);
+        ksz_update_irq(s);
+        return;
+    }
+    if (addr >= KS_P1MBSR && addr < KS_P1ANAR) {
+        return;         /* PHY status and IDs are read-only */
+    }
+    if (addr >= KS_P1SR && addr < KS_P1SR + 2) {
+        return;
+    }
+    switch (size) {
+    case 1:  s->reg[addr] = val; break;
+    case 2:  stw_le_p(s->reg + addr, val); break;
+    default: stl_le_p(s->reg + addr, val); break;
+    }
+
+    switch (reg) {
+    case KS_DMA_TX_ADDR:
+        s->tx_cur = ksz_r32(s, reg) & ~3u;
+        break;
+    case KS_DMA_RX_ADDR:
+        s->rx_cur = ksz_r32(s, reg) & ~3u;
+        s->rx_stopped = false;
+        break;
+    case KS_DMA_TX_START:
+    case KS_DMA_TX_CTRL:
+        ksz_transmit(s);
+        break;
+    case KS_DMA_RX_START:
+    case KS_DMA_RX_CTRL:
+        s->rx_stopped = false;
+        if (ksz_can_receive(qemu_get_queue(s->nic))) {
+            qemu_flush_queued_packets(qemu_get_queue(s->nic));
+        }
+        break;
+    case KS_INT_ENABLE:
+        ksz_update_irq(s);
+        break;
+    default:
+        break;
+    }
+    if (addr == KS_GLOBAL_CTRL && (val & 1)) {
+        ksz_soft_reset(s);
+    } else if (addr == KS_P1MBCR) {
+        /* restart autonegotiation and reset complete at once */
+        stw_le_p(s->reg + KS_P1MBCR,
+                 lduw_le_p(s->reg + KS_P1MBCR) & ~0x8200);
+    }
+}
+
+static const MemoryRegionOps ksz_mmio_ops = {
+    .read = ksz_mmio_read,
+    .write = ksz_mmio_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
+static NetClientInfo ksz_net_info = {
+    .type = NET_CLIENT_DRIVER_NIC,
+    .size = sizeof(NICState),
+    .can_receive = ksz_can_receive,
+    .receive = ksz_receive,
+};
+
+static void ksz_realize(PCIDevice *dev, Error **errp)
+{
+    KSZ8841State *s = KSZ8841_PCI(dev);
+
+    pci_set_byte(&dev->config[PCI_INTERRUPT_PIN], 1);   /* INTA# */
+    memory_region_init_io(&s->mmio, OBJECT(dev), &ksz_mmio_ops, s,
+                          "ksz8841", KSZ_REG_SIZE);
+    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
+    qdev_init_gpio_out(DEVICE(dev), &s->irq, 1);
+
+    qemu_macaddr_default_if_unset(&s->conf.macaddr);
+    s->nic = qemu_new_nic(&ksz_net_info, &s->conf,
+                          object_get_typename(OBJECT(dev)), DEVICE(dev)->id,
+                          &DEVICE(dev)->mem_reentrancy_guard, s);
+    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+    ksz_soft_reset(s);
+}
+
+static void ksz_exit(PCIDevice *dev)
+{
+    KSZ8841State *s = KSZ8841_PCI(dev);
+
+    qemu_del_nic(s->nic);
+}
+
+static void ksz_reset(DeviceState *dev)
+{
+    ksz_soft_reset(KSZ8841_PCI(dev));
+}
+
+static const Property ksz_properties[] = {
+    DEFINE_NIC_PROPERTIES(KSZ8841State, conf),
+};
+
+static void ksz_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->realize = ksz_realize;
+    k->exit = ksz_exit;
+    k->vendor_id = 0x16c6;      /* Micrel */
+    k->device_id = 0x8841;
+    k->revision = 0x10;
+    k->class_id = PCI_CLASS_NETWORK_ETHERNET;
+    k->subsystem_vendor_id = 0x16c6;
+    k->subsystem_id = 0x8841;
+    device_class_set_legacy_reset(dc, ksz_reset);
+    device_class_set_props(dc, ksz_properties);
+    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
+    dc->desc = "Micrel KSZ8841 PCI Ethernet";
+}
+
+static const TypeInfo ksz_info = {
+    .name = TYPE_KSZ8841_PCI,
+    .parent = TYPE_PCI_DEVICE,
+    .instance_size = sizeof(KSZ8841State),
+    .class_init = ksz_class_init,
+    .interfaces = (const InterfaceInfo[]) {
+        { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { },
+    },
+};
+
+static void ksz_register_types(void)
+{
+    type_register_static(&ksz_info);
+}
+
+type_init(ksz_register_types)
