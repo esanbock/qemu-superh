@@ -32,6 +32,8 @@
 #include "hw/ide/ide-bus.h"
 #include "hw/ide/ide-internal.h"
 #include "system/blockdev.h"
+#include "ui/input.h"
+#include "standard-headers/linux/input.h"
 
 #define FPGA_VENDOR_ID      0x10ee  /* Xilinx */
 #define FPGA_DEVICE_ID      0x7534
@@ -70,7 +72,7 @@
 #define DSP_MSG_WORDS       512     /* 2 KiB shared memory */
 #define DSP_Q_LEN           16
 #define IPC_MAX_WORDS       72
-#define IPC_RXQ_FRAMES      16
+#define IPC_RXQ_FRAMES      64
 #define IPC_VERSION         0x10
 #define CIC_FPGA_IRQ_IPC    10
 
@@ -168,7 +170,15 @@ struct CICFpgaState {
     QEMUTimer ioc_status_timer;
     unsigned ioc_status_period_ms;
     QEMUTimer most_timer;
-    uint8_t most_mpr, most_sbc;
+    uint8_t most_mpr, most_sbc, most_rx_seq;
+    QEMUTimer veh_timer;
+    bool veh_notify;
+    /* iDrive controller (FBlock 0xE5) on the same node */
+    bool ctl_notify;
+    uint8_t ctl_count;
+    uint16_t ctl_pos;
+    uint8_t veh_clamp[24], veh_terminal[24];
+    unsigned veh_clamp_len, veh_terminal_len;
     /* audio DSP stand-in */
     uint32_t dsp_ctrl, dsp_int, dsp_ien, dsp_imask;
     uint32_t dsp_mtx, dsp_mrx, dsp_ctx, dsp_crx, dsp_crx_count;
@@ -401,7 +411,35 @@ static void ipc_ioc_most_neton(void *opaque)
     uint8_t f[2 + 7] = { 7, IOC_CH_MOST, IOC_MOST_EVENT,
                          0, IOC_MOST_EV_STATE, IOC_MOST_STATE_ON,
                          s->most_mpr, 0, s->most_sbc };
+    /* code 32: the node count changed, {new, old}; this starts the scan */
+    uint8_t m[2 + 5] = { 5, IOC_CH_MOST, IOC_MOST_EVENT, 0, 32,
+                         s->most_mpr, 0 };
+
     ipc_ioc_send(s, f, sizeof(f));
+    ipc_ioc_send(s, m, sizeof(m));
+    if (getenv("CIC_MOST_SCAN")) {
+        /*
+         * Experiment: announce function blocks lo..hi (instance 1) as
+         * hosted by the I/O controller and see which ones the application
+         * subscribes to.  CIC_MOST_SCAN=lo-hi[,type]
+         */
+        unsigned lo = 3, hi = 0x21, type = 0, inst = 1;
+
+        sscanf(getenv("CIC_MOST_SCAN"), "%x-%x,%u,%x", &lo, &hi, &type,
+               &inst);
+        for (unsigned fb = lo; fb <= hi; ) {
+            uint8_t g[2 + 2 + 2 * 20] = { 0, IOC_CH_MOST, 0, type };
+            unsigned n = 0;
+
+            for (; fb <= hi && n < 20; fb++) {
+                g[4 + 2 * n] = fb;
+                g[5 + 2 * n] = inst;
+                n++;
+            }
+            g[0] = 2 + 2 * n;
+            ipc_ioc_send(s, g, 4 + 2 * n);
+        }
+    }
 }
 
 static void ipc_ioc_most(CICFpgaState *s, unsigned len)
@@ -417,6 +455,333 @@ static void ipc_ioc_most(CICFpgaState *s, unsigned len)
             timer_mod(&s->most_timer,
                       qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200);
         }
+    } else if (len == 4 && ipc_tx_byte(s, 2) == 0 && ipc_tx_byte(s, 3) == 0 &&
+               getenv("CIC_MOST_FBREPLY")) {
+        /*
+         * Experiment: answer a function-block registration {block,
+         * instance} with a class-0 item of the given type.
+         * CIC_MOST_FBREPLY=type[,third byte]
+         */
+        unsigned type = 16, third = 0x100;
+        uint8_t f[2 + 5] = { 4, IOC_CH_MOST, 0, 0,
+                             ipc_tx_byte(s, 4), ipc_tx_byte(s, 5), 0 };
+
+        sscanf(getenv("CIC_MOST_FBREPLY"), "%u,%x", &type, &third);
+        f[3] = type;
+        if (third < 0x100) {
+            f[0] = 5;
+            f[6] = third;
+        }
+        ipc_ioc_send(s, f, 2 + f[0]);
+    }
+}
+
+/*
+ * Channel 4 carries the MOST control messages themselves.  A frame is a
+ * sequence byte, a message count and that many messages:
+ *
+ *   length (header + data), then the 11-byte header
+ *     address[2]  target (to the network) or source (from it)
+ *     FBlockID, InstID, FktID[2], OpType, data length[2], 0, 0xff
+ *   the data, and the trailer fa de.
+ *
+ * For each message it sends the application wants a transmit status: a
+ * message with FktID 0xffff whose data is {status, FktID[2], OpType};
+ * status 0x10 is success.
+ *
+ * The application is the network master and scans the other nodes with
+ * NetBlock.FBlockIDs.Get to 0x0400 + position.  The stand-in answers for
+ * the nodes it invents (see most_node_fblocks).
+ */
+#define IOC_CH_MOSTMSG      4
+#define MOST_HDR_LEN        11
+#define MOST_FKT_TXSTATUS   0xffff
+#define MOST_XMIT_SUCCESS   0x10
+#define MOST_FB_NETBLOCK    0x01
+#define MOST_FKT_FBLOCKIDS  0x000
+#define MOST_OP_GET         0x1
+#define MOST_OP_STATUS      0xc
+
+static void most_send(CICFpgaState *s, uint16_t addr, uint8_t fb,
+                      uint8_t inst, uint16_t fkt, uint8_t op,
+                      const uint8_t *data, unsigned n)
+{
+    uint8_t f[2 + 3 + MOST_HDR_LEN + 64 + 2];
+    uint8_t *h = f + 5;
+
+    assert(n <= 64);
+    f[0] = 3 + MOST_HDR_LEN + n + 2;
+    f[1] = IOC_CH_MOSTMSG;
+    f[2] = s->most_rx_seq++;
+    f[3] = 1;
+    f[4] = MOST_HDR_LEN + n;
+    h[0] = addr >> 8;
+    h[1] = addr;
+    h[2] = fb;
+    h[3] = inst;
+    h[4] = fkt >> 8;
+    h[5] = fkt;
+    h[6] = op;
+    h[7] = n >> 8;
+    h[8] = n;
+    h[9] = 0;
+    h[10] = 0xff;
+    if (n) {
+        memcpy(h + MOST_HDR_LEN, data, n);
+    }
+    h[MOST_HDR_LEN + n] = 0xfa;
+    h[MOST_HDR_LEN + n + 1] = 0xde;
+    ipc_ioc_send(s, f, 2 + f[0]);
+}
+
+#define MOST_FB_VEHICLE         0x05
+#define MOST_FB_CONTROLLER      0xe5
+
+/* Function blocks of the invented node at ring position @pos, as pairs. */
+static unsigned most_node_fblocks(CICFpgaState *s, unsigned pos,
+                                  uint8_t *list)
+{
+    if (pos == 1) {
+        /*
+         * A vehicle gateway: FBlock 0x05 "Vehicle", instance 0 (terminal
+         * state) and FBlock 0xE5, instance 1 (the iDrive controller).
+         * CIC_MOST_NODE1="bb.ii,bb.ii" replaces the list (experiments).
+         */
+        const char *e = getenv("CIC_MOST_NODE1");
+        unsigned n = 0, fb, inst;
+        int used;
+
+        if (!e) {
+            list[0] = MOST_FB_VEHICLE;
+            list[1] = 0;
+            list[2] = MOST_FB_CONTROLLER;
+            list[3] = 1;
+            return 4;
+        }
+        while (n < 30 && sscanf(e, "%x.%x%n", &fb, &inst, &used) == 2) {
+            list[n++] = fb;
+            list[n++] = inst;
+            e += used;
+            if (*e == ',') {
+                e++;
+            }
+        }
+        return n;
+    }
+    return 0;
+}
+
+/*
+ * The invented node 1 is the vehicle gateway.  Its FBlock 0x05 "Vehicle"
+ * (instance 0) is where the application's power-state logic gets the
+ * terminal state: it sets notifications (FktID 0x001) for ClampStatus
+ * 0x220 and TerminalStatus 0x21f, among others, and falls back to
+ * "unknown" and standby when no status arrives for 5 s.  The stand-in
+ * sends both once a second after the first notification request.
+ */
+#define MOST_NODE_VEHICLE       0x0101
+#define MOST_FKT_NOTIFICATION   0x001
+#define MOST_FKT_TERMINAL       0x21f
+#define MOST_FKT_CLAMP          0x220
+
+static void veh_status(void *opaque)
+{
+    CICFpgaState *s = opaque;
+
+    most_send(s, MOST_NODE_VEHICLE, MOST_FB_VEHICLE, 0, MOST_FKT_CLAMP,
+              MOST_OP_STATUS, s->veh_clamp, s->veh_clamp_len);
+    most_send(s, MOST_NODE_VEHICLE, MOST_FB_VEHICLE, 0, MOST_FKT_TERMINAL,
+              MOST_OP_STATUS, s->veh_terminal, s->veh_terminal_len);
+    timer_mod(&s->veh_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
+}
+
+/*
+ * The iDrive controller.  In the car it is a K-CAN device; the application
+ * sees it as FBlock 0xE5 instance 1 and asks for notification of three
+ * functions.  Data layouts as documented by the IDEmu project (its
+ * docs/CIC.md), all Status messages from the controller:
+ *
+ *   0xC10 rotary encoder   01 1d <count> <position, 2 bytes> 1e 00
+ *   0xC20 push button      01 1d <count> <state> <direction> <field> <bits>
+ *         field 0x1e: knob pressed (bits 1)
+ *         field 0x1d: knob tilted, direction 1 up, 2 right, 4 down, 8 left
+ *         field 0:    keys, bits 1 MENU, 2 BACK, 4 OPTION, 8 RADIO, 16 CD,
+ *                     32 NAV, 64 TEL
+ *         state 1 pressed, 0 released
+ *   0xC30 encoder configuration: the application sets 1d 01 <n> ..., the
+ *         answer 01 1d <n> 00 enables the encoder
+ *
+ * <count> numbers the controller's messages; the position is absolute.
+ * Keys in the QEMU window stand in for the controller:
+ *   Return press, arrows tilt, Page Up/Down or , . turn,
+ *   M menu, Backspace/Esc back, O option, R radio, C CD, N nav, T telephone
+ */
+#define MOST_FKT_CTL_ROTARY     0xc10
+#define MOST_FKT_CTL_BUTTON     0xc20
+#define MOST_FKT_CTL_CONFIG     0xc30
+#define CTL_FIELD_KEYS          0x00
+#define CTL_FIELD_TILT          0x1d
+#define CTL_FIELD_PRESS         0x1e
+
+static void ctl_send_rotary(CICFpgaState *s)
+{
+    uint8_t d[7] = { 0x01, 0x1d, s->ctl_count++, s->ctl_pos >> 8, s->ctl_pos,
+                     0x1e, 0x00 };
+
+    fprintf(stderr, "[CTL] rotary position %u\n", s->ctl_pos);
+    most_send(s, MOST_NODE_VEHICLE, MOST_FB_CONTROLLER, 1,
+              MOST_FKT_CTL_ROTARY, MOST_OP_STATUS, d, sizeof(d));
+}
+
+static void ctl_send_button(CICFpgaState *s, bool down, uint8_t dir,
+                            uint8_t field, uint8_t bits)
+{
+    uint8_t d[7] = { 0x01, 0x1d, s->ctl_count++, down, dir, field, bits };
+
+    fprintf(stderr, "[CTL] button %s dir %u field 0x%02x bits 0x%02x\n",
+            down ? "down" : "up", dir, field, bits);
+    most_send(s, MOST_NODE_VEHICLE, MOST_FB_CONTROLLER, 1,
+              MOST_FKT_CTL_BUTTON, MOST_OP_STATUS, d, sizeof(d));
+}
+
+static void ctl_key_event(DeviceState *dev, QemuConsole *src,
+                          QemuInputEvent *evt)
+{
+    CICFpgaState *s = CIC_FPGA(dev);
+    bool down = evt->key.down;
+    int turn = 0;
+
+    if (!s->ctl_notify) {
+        return;
+    }
+    switch (evt->key.key) {
+    case KEY_ENTER:
+    case KEY_KPENTER:
+        ctl_send_button(s, down, 0, CTL_FIELD_PRESS, 1);
+        break;
+    case KEY_UP:
+        ctl_send_button(s, down, 1, CTL_FIELD_TILT, 0);
+        break;
+    case KEY_RIGHT:
+        ctl_send_button(s, down, 2, CTL_FIELD_TILT, 0);
+        break;
+    case KEY_DOWN:
+        ctl_send_button(s, down, 4, CTL_FIELD_TILT, 0);
+        break;
+    case KEY_LEFT:
+        ctl_send_button(s, down, 8, CTL_FIELD_TILT, 0);
+        break;
+    case KEY_M:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 1);
+        break;
+    case KEY_BACKSPACE:
+    case KEY_ESC:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 2);
+        break;
+    case KEY_O:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 4);
+        break;
+    case KEY_R:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 8);
+        break;
+    case KEY_C:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 16);
+        break;
+    case KEY_N:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 32);
+        break;
+    case KEY_T:
+        ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 64);
+        break;
+    case KEY_PAGEDOWN:
+    case KEY_DOT:
+        turn = 1;
+        break;
+    case KEY_PAGEUP:
+    case KEY_COMMA:
+        turn = -1;
+        break;
+    default:
+        break;
+    }
+    if (turn && down) {
+        s->ctl_pos += turn;
+        ctl_send_rotary(s);
+    }
+}
+
+static const QemuInputHandler ctl_input_handler = {
+    .name  = "BMW iDrive controller",
+    .mask  = INPUT_EVENT_MASK_KEY,
+    .event = ctl_key_event,
+};
+
+static void ipc_ioc_mostmsg(CICFpgaState *s, unsigned len)
+{
+    unsigned count = ipc_tx_byte(s, 3);
+    unsigned o = 4;
+
+    while (count-- && o + 1 + MOST_HDR_LEN <= len + 2) {
+        unsigned plen = ipc_tx_byte(s, o);
+        uint16_t addr = ipc_tx_byte(s, o + 1) << 8 | ipc_tx_byte(s, o + 2);
+        uint8_t fb = ipc_tx_byte(s, o + 3);
+        uint8_t inst = ipc_tx_byte(s, o + 4);
+        uint16_t fkt = ipc_tx_byte(s, o + 5) << 8 | ipc_tx_byte(s, o + 6);
+        uint8_t op = ipc_tx_byte(s, o + 7);
+        uint8_t st[4] = { MOST_XMIT_SUCCESS, fkt >> 8, fkt, op };
+        unsigned pos = addr - 0x0400;
+
+        fprintf(stderr, "[MOST] app -> %04x  %02x.%02x  fkt %03x op %x  "
+                "len %u\n", addr, fb, inst, fkt, op, plen - MOST_HDR_LEN);
+        most_send(s, addr, fb, inst, MOST_FKT_TXSTATUS, op, st, sizeof(st));
+        if (fb == MOST_FB_NETBLOCK && fkt == MOST_FKT_FBLOCKIDS &&
+            op == MOST_OP_GET && pos >= 1 && pos < s->most_mpr) {
+            uint8_t list[32];
+            unsigned n = most_node_fblocks(s, pos, list);
+
+            most_send(s, 0x0100 + pos, MOST_FB_NETBLOCK, pos,
+                      MOST_FKT_FBLOCKIDS, MOST_OP_STATUS, list, n);
+        }
+        if (addr == MOST_NODE_VEHICLE && fb == MOST_FB_VEHICLE &&
+            fkt == MOST_FKT_NOTIFICATION && !s->veh_notify) {
+            s->veh_notify = true;
+            timer_mod(&s->veh_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20);
+        }
+        if (addr == MOST_NODE_VEHICLE && fb == MOST_FB_CONTROLLER) {
+            if (fkt == MOST_FKT_NOTIFICATION && op == 0) {
+                /*
+                 * Set: control byte, device, then the functions.  A new
+                 * notification is answered with the current status.
+                 */
+                unsigned k;
+
+                s->ctl_notify = true;
+                for (k = 3; k + 1 < plen - MOST_HDR_LEN; k += 2) {
+                    unsigned b = o + 1 + MOST_HDR_LEN + k;
+                    uint16_t f = ipc_tx_byte(s, b) << 8 | ipc_tx_byte(s, b + 1);
+
+                    if (f == MOST_FKT_CTL_ROTARY) {
+                        ctl_send_rotary(s);
+                    } else if (f == MOST_FKT_CTL_BUTTON) {
+                        ctl_send_button(s, false, 0, 0, 0);
+                    } else if (f == MOST_FKT_CTL_CONFIG) {
+                        static const uint8_t d[4] = { 0x01, 0x1d, 0, 0 };
+
+                        most_send(s, addr, fb, inst, f, MOST_OP_STATUS, d,
+                                  sizeof(d));
+                    }
+                }
+            } else if (fkt == MOST_FKT_CTL_CONFIG && plen >= MOST_HDR_LEN + 3) {
+                uint8_t d[4] = { 0x01, 0x1d,
+                                 ipc_tx_byte(s, o + 1 + MOST_HDR_LEN + 2),
+                                 0x00 };
+
+                most_send(s, addr, fb, inst, fkt, MOST_OP_STATUS, d,
+                          sizeof(d));
+            }
+        }
+        o += 1 + plen + 2;
     }
 }
 
@@ -445,6 +810,8 @@ static void ipc_host_frame(CICFpgaState *s)
             ipc_ioc_eeprom(s, (s->ipc_tx[0] & 0xff) + 2);
         } else if (ch == IOC_CH_MOST) {
             ipc_ioc_most(s, s->ipc_tx[0] & 0xff);
+        } else if (ch == IOC_CH_MOSTMSG) {
+            ipc_ioc_mostmsg(s, s->ipc_tx[0] & 0xff);
         }
     }
     s->ipc_int |= IPC_INT_TXACK;
@@ -1106,11 +1473,38 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
     }
     timer_init_ms(&s->ipc_timer, QEMU_CLOCK_VIRTUAL, ipc_ioc_flow, s);
     timer_init_ms(&s->most_timer, QEMU_CLOCK_VIRTUAL, ipc_ioc_most_neton, s);
+    timer_init_ms(&s->veh_timer, QEMU_CLOCK_VIRTUAL, veh_status, s);
+    {
+        /* status data, hex bytes: CIC_VEH_CLAMP, CIC_VEH_TERMINAL */
+        const char *e[2] = { getenv("CIC_VEH_CLAMP"),
+                             getenv("CIC_VEH_TERMINAL") };
+        uint8_t *d[2] = { s->veh_clamp, s->veh_terminal };
+        unsigned *n[2] = { &s->veh_clamp_len, &s->veh_terminal_len };
+
+        for (int i = 0; i < 2; i++) {
+            unsigned v;
+            int used;
+            /*
+             * ClampStatus: 16-bit value, then terminal R and terminal 15
+             * on; TerminalStatus: four bytes
+             */
+            const char *p = e[i] ? e[i] : i ? "00000000" : "0000010100000000";
+
+            *n[i] = 0;
+            while (*n[i] < 24 && sscanf(p, "%2x%n", &v, &used) == 1) {
+                d[i][(*n[i])++] = v;
+                p += used;
+            }
+        }
+    }
     /*
-     * The stand-in reports the network as on with the CIC as its only
-     * node.  CIC_MOST_MPR=<nodes> changes the count, 0 keeps it off.
+     * The stand-in reports the network as on with two nodes: the CIC and
+     * an invented vehicle gateway (see most_node_fblocks).
+     * CIC_MOST_MPR=<nodes> changes the count, 0 keeps the network off.
      */
-    s->most_mpr = getenv("CIC_MOST_MPR") ? atoi(getenv("CIC_MOST_MPR")) : 1;
+    s->most_mpr = getenv("CIC_MOST_MPR") ? atoi(getenv("CIC_MOST_MPR")) : 2;
+    qemu_input_handler_activate(
+        qemu_input_handler_register(DEVICE(dev), &ctl_input_handler));
     s->most_sbc = getenv("CIC_MOST_SBC") ?
                   strtoul(getenv("CIC_MOST_SBC"), NULL, 0) : 0x0c;
     timer_init_us(&s->dsp_timer, QEMU_CLOCK_VIRTUAL, dsp_timer_cb, s);
@@ -1127,7 +1521,8 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
         /* Bring-up knobs until the right values are known */
         const char *e;
 
-        s->ioc_wakeup_reason = (e = getenv("CIC_IOC_WUR")) ? atoi(e) : 16;
+        /* 13: woken by CAN (16, a disc being inserted, leads to standby) */
+        s->ioc_wakeup_reason = (e = getenv("CIC_IOC_WUR")) ? atoi(e) : 13;
         s->ioc_bus_status = (e = getenv("CIC_IOC_BUS")) ?
                             strtoul(e, NULL, 0) : 0x10;
         s->ioc_status_len = (e = getenv("CIC_IOC_LEN")) ? atoi(e) : 9;
