@@ -166,6 +166,7 @@ struct CICFpgaState {
     uint8_t ioc_wakeup_reason, ioc_bus_status, ioc_voltage;
     uint8_t ioc_last_event, ioc_last_data, ioc_status_len;
     uint8_t *ioc_eeprom;
+    unsigned ioc_eeprom_used;
     QEMUTimer ipc_timer;
     QEMUTimer ioc_status_timer;
     unsigned ioc_status_period_ms;
@@ -176,6 +177,7 @@ struct CICFpgaState {
     /* iDrive controller (FBlock 0xE5) on the same node */
     bool ctl_notify;
     uint8_t ctl_count;
+    uint8_t hmi_lang;
     uint16_t ctl_pos;
     uint8_t veh_clamp[24], veh_terminal[24];
     unsigned veh_clamp_len, veh_terminal_len;
@@ -228,8 +230,10 @@ static void ipc_log_frame(const char *dir, const uint32_t *w, unsigned words)
 {
     static int count;
     unsigned len = (w[0] & 0xff) + 2, i;
+    unsigned ch = (w[0] >> 8) & 0xff;
 
-    if (++count > 3000) {
+    /* the periodic status (2) and MOST (4) channels fill the log quickly */
+    if ((ch == 2 || ch == 4) && ++count > 3000) {
         return;
     }
     fprintf(stderr, "[IPC] %s ch%u len=%u:", dir, (w[0] >> 8) & 0xff,
@@ -351,6 +355,56 @@ static uint8_t ipc_tx_byte(CICFpgaState *s, unsigned i)
                                  : 0;
 }
 
+/*
+ * CIC_EEPROM=<file> is the EEPROM image: loaded at start (a shorter file
+ * leaves the rest erased), and with CIC_EEPROM_SAVE=1 written back after
+ * every write, so that what the unit stores survives a restart.
+ *
+ * The unit's own /dev/eeprom/.raw is the 8 KiB device without its first
+ * 12 bytes; a file of that size (8180 bytes) is taken to be such a dump
+ * and loaded at address 12.  Saved images are always the full device.
+ */
+#define IOC_E2P_DEV_SIZE    0x2000
+#define IOC_E2P_RAW_SKIP    12
+
+static void ioc_eeprom_load(CICFpgaState *s)
+{
+    const char *path = getenv("CIC_EEPROM");
+    FILE *f = path ? fopen(path, "rb") : NULL;
+
+    memset(s->ioc_eeprom, 0xff, IOC_E2P_SIZE);
+    if (f) {
+        size_t n = fread(s->ioc_eeprom, 1, IOC_E2P_SIZE, f);
+
+        fclose(f);
+        if (n == IOC_E2P_DEV_SIZE - IOC_E2P_RAW_SKIP) {
+            memmove(s->ioc_eeprom + IOC_E2P_RAW_SKIP, s->ioc_eeprom, n);
+            memset(s->ioc_eeprom, 0xff, IOC_E2P_RAW_SKIP);
+            n += IOC_E2P_RAW_SKIP;
+        }
+        s->ioc_eeprom_used = n;
+        fprintf(stderr, "[E2P] loaded %zu bytes from %s\n", n, path);
+    } else if (path && !getenv("CIC_EEPROM_SAVE")) {
+        fprintf(stderr, "[E2P] cannot read %s: starting erased\n", path);
+    }
+}
+
+static void ioc_eeprom_save(CICFpgaState *s)
+{
+    const char *path = getenv("CIC_EEPROM");
+    FILE *f;
+
+    if (!path || !getenv("CIC_EEPROM_SAVE")) {
+        return;
+    }
+    f = fopen(path, "wb");
+    if (f) {
+        fwrite(s->ioc_eeprom, 1,
+               MAX(s->ioc_eeprom_used, (unsigned)IOC_E2P_DEV_SIZE), f);
+        fclose(f);
+    }
+}
+
 static void ipc_ioc_eeprom(CICFpgaState *s, unsigned frame_len)
 {
     static const uint8_t ack[] = { 5 + 1, IOC_CH_TUNNEL, IOC_TUNNEL_E2P,
@@ -378,6 +432,10 @@ static void ipc_ioc_eeprom(CICFpgaState *s, unsigned frame_len)
         for (i = 0; i < len && 7 + i < frame_len; i++) {
             s->ioc_eeprom[(addr + i) % IOC_E2P_SIZE] = ipc_tx_byte(s, 7 + i);
         }
+        if (getenv("CIC_EEPROM_LOG")) {
+            fprintf(stderr, "[E2P] write 0x%04x len %u\n", addr, len);
+        }
+        ioc_eeprom_save(s);
         ipc_ioc_send(s, ack, sizeof(ack));
     }
 }
@@ -615,6 +673,7 @@ static void veh_status(void *opaque)
  * Keys in the QEMU window stand in for the controller:
  *   Return press, arrows tilt, Page Up/Down or , . turn,
  *   M menu, Backspace/Esc back, O option, R radio, C CD, N nav, T telephone
+ *   L next language (see ctl_send_language)
  */
 #define MOST_FKT_CTL_ROTARY     0xc10
 #define MOST_FKT_CTL_BUTTON     0xc20
@@ -642,6 +701,31 @@ static void ctl_send_button(CICFpgaState *s, bool down, uint8_t dir,
             down ? "down" : "up", dir, field, bits);
     most_send(s, MOST_NODE_VEHICLE, MOST_FB_CONTROLLER, 1,
               MOST_FKT_CTL_BUTTON, MOST_OP_STATUS, d, sizeof(d));
+}
+
+/*
+ * The user interface language comes from the vehicle: a Set of
+ * HumanMachineInterface.CurrentLanguage (FBlock 0x10 instance 1, FktID
+ * 0x200) with a language number; without it the HMI stays German.  Numbers
+ * as measured by the IDEmu project: 1 German, 2 English (UK), 4 Spanish,
+ * 5 Italian, 6 French, 8 Dutch.  CIC_HMI_LANG=<n> selects one; it is sent
+ * once the HMI has configured the controller.
+ */
+#define MOST_FB_HMI             0x10
+#define MOST_FKT_HMI_LANGUAGE   0x200
+
+static void ctl_send_language(CICFpgaState *s)
+{
+    const char *e = getenv("CIC_HMI_LANG");
+
+    if (!s->hmi_lang && e) {
+        s->hmi_lang = strtoul(e, NULL, 0);
+    }
+    if (s->hmi_lang) {
+        fprintf(stderr, "[CTL] language %u\n", s->hmi_lang);
+        most_send(s, MOST_NODE_VEHICLE, MOST_FB_HMI, 1,
+                  MOST_FKT_HMI_LANGUAGE, 0, &s->hmi_lang, 1);
+    }
 }
 
 static void ctl_key_event(DeviceState *dev, QemuConsole *src,
@@ -693,6 +777,13 @@ static void ctl_key_event(DeviceState *dev, QemuConsole *src,
     case KEY_T:
         ctl_send_button(s, down, 0, CTL_FIELD_KEYS, 64);
         break;
+    case KEY_L:
+        /* the vehicle's language setting: next language */
+        if (down) {
+            s->hmi_lang = s->hmi_lang % 24 + 1;
+            ctl_send_language(s);
+        }
+        break;
     case KEY_PAGEDOWN:
     case KEY_DOT:
         turn = 1;
@@ -732,7 +823,11 @@ static void ipc_ioc_mostmsg(CICFpgaState *s, unsigned len)
         unsigned pos = addr - 0x0400;
 
         fprintf(stderr, "[MOST] app -> %04x  %02x.%02x  fkt %03x op %x  "
-                "len %u\n", addr, fb, inst, fkt, op, plen - MOST_HDR_LEN);
+                "len %u:", addr, fb, inst, fkt, op, plen - MOST_HDR_LEN);
+        for (unsigned k = 0; k < plen - MOST_HDR_LEN && k < 16; k++) {
+            fprintf(stderr, " %02x", ipc_tx_byte(s, o + 1 + MOST_HDR_LEN + k));
+        }
+        fprintf(stderr, "\n");
         most_send(s, addr, fb, inst, MOST_FKT_TXSTATUS, op, st, sizeof(st));
         if (fb == MOST_FB_NETBLOCK && fkt == MOST_FKT_FBLOCKIDS &&
             op == MOST_OP_GET && pos >= 1 && pos < s->most_mpr) {
@@ -779,6 +874,7 @@ static void ipc_ioc_mostmsg(CICFpgaState *s, unsigned len)
 
                 most_send(s, addr, fb, inst, fkt, MOST_OP_STATUS, d,
                           sizeof(d));
+                ctl_send_language(s);
             }
         }
         o += 1 + plen + 2;
@@ -1514,9 +1610,9 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
                   ipc_ioc_status_tick, s);
     s->ioc_status_period_ms = getenv("CIC_IOC_PERIOD_MS") ?
                               atoi(getenv("CIC_IOC_PERIOD_MS")) : 250;
-    /* The capture has no EEPROM image: start erased */
+    /* The capture has no EEPROM image: erased unless CIC_EEPROM names one */
     s->ioc_eeprom = g_malloc(IOC_E2P_SIZE);
-    memset(s->ioc_eeprom, 0xff, IOC_E2P_SIZE);
+    ioc_eeprom_load(s);
     {
         /* Bring-up knobs until the right values are known */
         const char *e;

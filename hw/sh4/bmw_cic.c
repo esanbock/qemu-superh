@@ -32,6 +32,7 @@
 #include "hw/pci/pci_device.h"
 #include "hw/core/sysbus.h"
 #include "hw/sh4/bmw_cic_fpga.h"
+#include "net/net.h"
 #include "system/blockdev.h"
 #include "hw/block/flash.h"
 #include "hw/core/irq.h"
@@ -45,7 +46,7 @@
  * requests 84 MB with "-n84M".
  */
 #define CIC_RAM_BASE    0x08000000
-#define CIC_RAM_SIZE        (512 * MiB)
+#define CIC_RAM_SIZE        (384 * MiB)
 #define CIC_RAM_LOW_SIZE    (256 * MiB)     /* visible at 0x08000000 */
 #define CIC_RAM_HIGH_BASE   0x58000000      /* the rest */
 #define CIC_FLASH_SIZE  (128 * MiB)
@@ -285,11 +286,14 @@ static void cic_init(MachineState *machine)
      * for more than 256 MiB keeps the first 256 MiB at 0x08000000 and
      * expects the rest at 0x58000000, right after the aliased part.
      *
-     * The unit is reported to carry 1 GiB, but its drivers take DMA
-     * buffer addresses with the 32-bit mem_offset() call, which fails for
-     * memory above 0x7fffffff, and free memory is handed out from the top;
-     * with 1 GiB the DSP driver does not start.  512 MiB keeps all RAM
-     * below that.  CIC_RAM_MB overrides the size.
+     * The default is 384 MiB: 256 at 0x08000000 and 128 at 0x58000000.
+     * That is what the unit's PCI server sets the bus-master windows up
+     * for (PCI 0x40000000-0x5fffffff, the 32-bit view of a 512 MiB DDR
+     * whose first 128 MiB have no 29-bit address).  Drivers allocate from
+     * the top of memory: with 512 MiB the Ethernet driver's descriptors
+     * land above 0x60000000, outside the window, and with 1 GiB the DSP
+     * driver's 32-bit mem_offset() call fails above 0x7fffffff.
+     * CIC_RAM_MB overrides the size.
      */
     s->ram_size = CIC_RAM_SIZE;
     if (getenv("CIC_RAM_MB")) {
@@ -423,6 +427,21 @@ static void cic_init(MachineState *machine)
         carmine_set_irq(s->carmine,
                         qdev_get_gpio_in(DEVICE(s->fpga),
                                          CIC_FPGA_IRQ_CARMINE));
+
+        /*
+         * Ethernet: a Micrel KSZ8841 (devn-micrel8841.so).  Slot 5 is the
+         * one pci-l6_B001.cfg gives interrupt source 2 ("setirq -s 5 -f 0
+         * -i 2"); which slot the chip really sits in is not known.
+         */
+        {
+            PCIDevice *eth = pci_new(PCI_DEVFN(5, 0), "ksz8841-pci");
+
+            qemu_configure_nic_device(DEVICE(eth), true, NULL);
+            pci_realize_and_unref(eth, pci_bus, &error_fatal);
+            qdev_connect_gpio_out(DEVICE(eth), 0,
+                                  qdev_get_gpio_in(DEVICE(s->fpga),
+                                                   CIC_FPGA_IRQ_ETH));
+        }
 
         timer_init_ns(&cic_bar_timer, QEMU_CLOCK_VIRTUAL,
                        cic_bar_check, s->carmine);

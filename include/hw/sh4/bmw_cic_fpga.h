@@ -18,6 +18,7 @@
  */
 #define CIC_FPGA_NR_IRQS    15
 #define CIC_FPGA_IRQ_CARMINE    4
+#define CIC_FPGA_IRQ_ETH        2
 
 /* Firmware-style BAR0 placement and the IRL output (level = code + 1). */
 void cic_fpga_setup(PCIDevice *dev, uint32_t bar0, qemu_irq irl);

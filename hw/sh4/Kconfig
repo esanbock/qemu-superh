@@ -52,6 +52,7 @@ config BMW_CIC
     depends on SH4
     select SH7785
     select CARMINE
+    select KSZ8841_PCI
     select PFLASH_CFI02
     select IDE_BUS
     select IDE_DEV
