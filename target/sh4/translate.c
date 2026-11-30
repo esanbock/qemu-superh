@@ -1731,14 +1731,18 @@ static void _decode_opc(DisasContext * ctx)
         CHECK_FPSCR_PR_0
         gen_helper_fsrra_FT(FREG(B11_8), tcg_env, FREG(B11_8));
         break;
-    case 0xf08d: /* fldi0 FRn - FPSCR: R[PR] */
+    /*
+     * FLDI0/FLDI1 are specified for FPSCR.PR = 0 only, but the hardware
+     * does not trap with PR = 1: it loads the single-precision constant
+     * into FRn all the same.  Code built for double-precision mode relies
+     * on that (the QNX graphics driver of the BMW CIC, for one).
+     */
+    case 0xf08d: /* fldi0 FRn */
         CHECK_FPU_ENABLED
-        CHECK_FPSCR_PR_0
         tcg_gen_movi_i32(FREG(B11_8), 0);
         return;
-    case 0xf09d: /* fldi1 FRn - FPSCR: R[PR] */
+    case 0xf09d: /* fldi1 FRn */
         CHECK_FPU_ENABLED
-        CHECK_FPSCR_PR_0
         tcg_gen_movi_i32(FREG(B11_8), 0x3f800000);
         return;
     case 0xf0ad: /* fcnvsd FPUL,DRn */
