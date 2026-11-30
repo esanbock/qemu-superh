@@ -167,6 +167,8 @@ struct CICFpgaState {
     QEMUTimer ipc_timer;
     QEMUTimer ioc_status_timer;
     unsigned ioc_status_period_ms;
+    QEMUTimer most_timer;
+    uint8_t most_mpr, most_sbc;
     /* audio DSP stand-in */
     uint32_t dsp_ctrl, dsp_int, dsp_ien, dsp_imask;
     uint32_t dsp_mtx, dsp_mrx, dsp_ctx, dsp_crx, dsp_crx_count;
@@ -382,6 +384,25 @@ static void ipc_ioc_eeprom(CICFpgaState *s, unsigned frame_len)
 #define IOC_CH_MOST         3
 #define IOC_MOST_GENERAL    3
 #define IOC_MOST_STARTUP    0
+/*
+ * Class 1 frames are network events: a 16-bit big-endian event code and
+ * parameters.  Code 2 is the network state: 0 = NetOn followed by three
+ * bytes (maximum position, i.e. the number of nodes; an unknown byte; the
+ * synchronous boundary), 1 = NetOff, 3 = Start.  Code 24 = NetReady,
+ * 25 = NetNotReady.
+ */
+#define IOC_MOST_EVENT      1
+#define IOC_MOST_EV_STATE   2
+#define IOC_MOST_STATE_ON   0
+
+static void ipc_ioc_most_neton(void *opaque)
+{
+    CICFpgaState *s = opaque;
+    uint8_t f[2 + 7] = { 7, IOC_CH_MOST, IOC_MOST_EVENT,
+                         0, IOC_MOST_EV_STATE, IOC_MOST_STATE_ON,
+                         s->most_mpr, 0, s->most_sbc };
+    ipc_ioc_send(s, f, sizeof(f));
+}
 
 static void ipc_ioc_most(CICFpgaState *s, unsigned len)
 {
@@ -392,6 +413,10 @@ static void ipc_ioc_most(CICFpgaState *s, unsigned len)
                              ipc_tx_byte(s, 8), ipc_tx_byte(s, 9),
                              ipc_tx_byte(s, 10) };
         ipc_ioc_send(s, f, sizeof(f));
+        if (s->most_mpr) {
+            timer_mod(&s->most_timer,
+                      qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 200);
+        }
     }
 }
 
@@ -1080,6 +1105,14 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
                                 qemu_allocate_irq(cic_fpga_ide_irq, s, i));
     }
     timer_init_ms(&s->ipc_timer, QEMU_CLOCK_VIRTUAL, ipc_ioc_flow, s);
+    timer_init_ms(&s->most_timer, QEMU_CLOCK_VIRTUAL, ipc_ioc_most_neton, s);
+    /*
+     * The stand-in reports the network as on with the CIC as its only
+     * node.  CIC_MOST_MPR=<nodes> changes the count, 0 keeps it off.
+     */
+    s->most_mpr = getenv("CIC_MOST_MPR") ? atoi(getenv("CIC_MOST_MPR")) : 1;
+    s->most_sbc = getenv("CIC_MOST_SBC") ?
+                  strtoul(getenv("CIC_MOST_SBC"), NULL, 0) : 0x0c;
     timer_init_us(&s->dsp_timer, QEMU_CLOCK_VIRTUAL, dsp_timer_cb, s);
     timer_init_ms(&s->dsp_out_timer, QEMU_CLOCK_VIRTUAL, dsp_out_next, s);
     timer_init_ms(&s->dsp_alive_timer, QEMU_CLOCK_VIRTUAL, dsp_alive, s);
