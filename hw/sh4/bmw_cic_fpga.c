@@ -65,6 +65,8 @@
 #define IPC_IEN_B           (FPGA_IPC_BASE + 0x1c)
 #define IPC_INT_RX          0x20
 #define IPC_INT_TXACK       0x80
+#define MLB_NUM_MODULES     4
+#define MLB_FIFO_WORDS      512
 #define DSP_MSG_WORDS       512     /* 2 KiB shared memory */
 #define DSP_Q_LEN           16
 #define IPC_MAX_WORDS       72
@@ -179,6 +181,15 @@ struct CICFpgaState {
     QEMUTimer dsp_out_timer;
     QEMUTimer dsp_alive_timer;
     uint32_t dsp_msg_id;
+    /* MLB modules */
+    struct {
+        uint32_t chan, int_source, int_enable;
+        uint32_t tx[MLB_FIFO_WORDS];
+        unsigned tx_len;
+        uint32_t rx[MLB_FIFO_WORDS];
+        unsigned rx_len, rx_pos;
+        uint32_t rx_tag;
+    } mlb[MLB_NUM_MODULES];
 };
 
 static void cic_fpga_update_irl(CICFpgaState *s)
@@ -360,6 +371,30 @@ static void ipc_ioc_eeprom(CICFpgaState *s, unsigned frame_len)
 }
 
 /* A complete frame from the host has reached the I/O controller */
+/*
+ * Channel 3 is the "IPC decoder" link between the application's MOST layer
+ * and the I/O controller, which owns the MOST network controller.  The
+ * first data byte is a class: 0 resources, 1 network events, 2 MOST
+ * messages, 3 general.  A general frame of type 0 is the start-up info
+ * {timestamp[4], IPC version[3]} that each side sends the other; the
+ * application speaks version 1.3.0.  Only that exchange is answered so far.
+ */
+#define IOC_CH_MOST         3
+#define IOC_MOST_GENERAL    3
+#define IOC_MOST_STARTUP    0
+
+static void ipc_ioc_most(CICFpgaState *s, unsigned len)
+{
+    if (len >= 9 && ipc_tx_byte(s, 2) == IOC_MOST_GENERAL &&
+        ipc_tx_byte(s, 3) == IOC_MOST_STARTUP) {
+        uint8_t f[2 + 9] = { 9, IOC_CH_MOST, IOC_MOST_GENERAL,
+                             IOC_MOST_STARTUP, 0, 0, 0, 1,
+                             ipc_tx_byte(s, 8), ipc_tx_byte(s, 9),
+                             ipc_tx_byte(s, 10) };
+        ipc_ioc_send(s, f, sizeof(f));
+    }
+}
+
 static void ipc_host_frame(CICFpgaState *s)
 {
     if (s->ipc_tx_len) {
@@ -383,6 +418,8 @@ static void ipc_host_frame(CICFpgaState *s)
         } else if (ch == IOC_CH_TUNNEL &&
                    ipc_tx_byte(s, 2) == IOC_TUNNEL_E2P) {
             ipc_ioc_eeprom(s, (s->ipc_tx[0] & 0xff) + 2);
+        } else if (ch == IOC_CH_MOST) {
+            ipc_ioc_most(s, s->ipc_tx[0] & 0xff);
         }
     }
     s->ipc_int |= IPC_INT_TXACK;
@@ -761,6 +798,117 @@ static bool dsp_write(CICFpgaState *s, uint32_t reg, uint32_t val)
     return true;
 }
 
+/*
+ * MLB core at 0x080000 (dev-mlb): the link to the MOST network controller.
+ * It is a set of "modules", each a one-way message pipe with a 32-byte
+ * register block from 0x080020:
+ *
+ *   +0x00  data FIFO, 32-bit words
+ *   +0x04  tag: bit 18 first chunk of a message, bit 17 chunk valid,
+ *          bit 16 last chunk, bit 19 error, low 16 bits words in the chunk.
+ *          Read on a receiver for the chunk waiting in the FIFO, written
+ *          on a transmitter after its data.
+ *   +0x08  channel
+ *   +0x0c  configuration: type << 24 | buffers << 16 | FIFO words.  Type
+ *          bits: 0 control / 1 asynchronous / 2 synchronous receiver,
+ *          4..6 the same as transmitters.  Zero ends the module list.
+ *   +0x18  interrupt source, bit 0: chunk received / chunk sent; write 1
+ *          to clear
+ *   +0x1c  interrupt enable
+ *
+ * The driver creates /dev/mlb/mod<n> per module; the application opens
+ * mod2 and mod3.  The order and sizes here are assumptions.
+ */
+#define FPGA_MLB_BASE       0x080000
+#define MLB_MOD_BASE        0x20
+#define MLB_MOD_SIZE        0x20
+#define MLB_MOD_DATA        0x00
+#define MLB_MOD_TAG         0x04
+#define MLB_MOD_CHANNEL     0x08
+#define MLB_MOD_CONFIG      0x0c
+#define MLB_MOD_INT_SOURCE  0x18
+#define MLB_MOD_INT_ENABLE  0x1c
+#define MLB_TAG_END         0x00010000
+#define MLB_TYPE_CTRL_RX    0x01
+#define MLB_TYPE_ASYNC_RX   0x02
+#define MLB_TYPE_CTRL_TX    0x10
+#define MLB_TYPE_ASYNC_TX   0x20
+#define CIC_FPGA_IRQ_MLB    8
+
+static const uint8_t mlb_types[MLB_NUM_MODULES] = {
+    MLB_TYPE_ASYNC_RX, MLB_TYPE_ASYNC_TX, MLB_TYPE_CTRL_RX, MLB_TYPE_CTRL_TX,
+};
+
+static void mlb_update_irq(CICFpgaState *s)
+{
+    int level = 0;
+
+    for (int i = 0; i < MLB_NUM_MODULES; i++) {
+        level |= s->mlb[i].int_source & s->mlb[i].int_enable & 1;
+    }
+    cic_fpga_irq_in(s, CIC_FPGA_IRQ_MLB, level);
+}
+
+static bool mlb_read(CICFpgaState *s, uint32_t off, uint32_t *val)
+{
+    unsigned n = (off - MLB_MOD_BASE) / MLB_MOD_SIZE;
+
+    if (off < MLB_MOD_BASE) {
+        return false;
+    }
+    if (n >= MLB_NUM_MODULES) {
+        *val = 0;           /* no more modules */
+        return true;
+    }
+    switch (off & (MLB_MOD_SIZE - 1)) {
+    case MLB_MOD_DATA:
+        *val = s->mlb[n].rx_pos < s->mlb[n].rx_len ?
+               s->mlb[n].rx[s->mlb[n].rx_pos++] : 0;
+        break;
+    case MLB_MOD_TAG:           *val = s->mlb[n].rx_tag; break;
+    case MLB_MOD_CHANNEL:       *val = s->mlb[n].chan; break;
+    case MLB_MOD_CONFIG:
+        *val = mlb_types[n] << 24 | 4 << 16 | MLB_FIFO_WORDS;
+        break;
+    case MLB_MOD_INT_SOURCE:    *val = s->mlb[n].int_source; break;
+    case MLB_MOD_INT_ENABLE:    *val = s->mlb[n].int_enable; break;
+    default:                    *val = 0; break;
+    }
+    return true;
+}
+
+static bool mlb_write(CICFpgaState *s, uint32_t off, uint32_t val)
+{
+    unsigned n = (off - MLB_MOD_BASE) / MLB_MOD_SIZE;
+
+    if (off < MLB_MOD_BASE || n >= MLB_NUM_MODULES) {
+        return false;
+    }
+    switch (off & (MLB_MOD_SIZE - 1)) {
+    case MLB_MOD_DATA:
+        if (s->mlb[n].tx_len < MLB_FIFO_WORDS) {
+            s->mlb[n].tx[s->mlb[n].tx_len++] = val;
+        }
+        return true;
+    case MLB_MOD_TAG:
+        fprintf(stderr, "[MLB] mod%u tx tag 0x%08x:", n, val);
+        for (unsigned i = 0; i < MIN(s->mlb[n].tx_len, 24); i++) {
+            fprintf(stderr, " %08x", s->mlb[n].tx[i]);
+        }
+        fprintf(stderr, "\n");
+        s->mlb[n].tx_len = 0;
+        s->mlb[n].int_source |= 1;      /* sent */
+        break;
+    case MLB_MOD_CHANNEL:       s->mlb[n].chan = val; break;
+    case MLB_MOD_INT_SOURCE:    s->mlb[n].int_source &= ~val; break;
+    case MLB_MOD_INT_ENABLE:    s->mlb[n].int_enable = val; break;
+    default:
+        return false;
+    }
+    mlb_update_irq(s);
+    return false;       /* also log and store */
+}
+
 static void cic_fpga_log(const char *op, hwaddr addr, unsigned size,
                          uint32_t val)
 {
@@ -823,6 +971,9 @@ static uint64_t cic_fpga_read(void *opaque, hwaddr addr, unsigned size)
     } else if ((addr & ~0xff) == FPGA_EMIF_BASE &&
                dsp_read(s, addr & 0xfc, &val)) {
         /* val set */
+    } else if ((addr & ~0xfff) == FPGA_MLB_BASE && size == 4 &&
+               mlb_read(s, addr - FPGA_MLB_BASE, &val)) {
+        /* val set */
     } else if (addr >= FPGA_EMIF_BASE + EMIF_DPRAM &&
                addr < FPGA_EMIF_BASE + EMIF_DPRAM + sizeof(s->dsp_out)) {
         /* the host reads what the DSP wrote, not its own data */
@@ -878,6 +1029,10 @@ static void cic_fpga_write(void *opaque, hwaddr addr, uint64_t val,
         cic_fpga_log("W", addr, size, val);
         return;
     }
+    if ((addr & ~0xfff) == FPGA_MLB_BASE && size == 4 &&
+        mlb_write(s, addr - FPGA_MLB_BASE, val)) {
+        return;
+    }
     if (addr == IPC_DATA_B && size == 4) {
         if (s->ipc_tx_open && s->ipc_tx_len < IPC_MAX_WORDS) {
             s->ipc_tx[s->ipc_tx_len++] = val;
@@ -931,7 +1086,7 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
     timer_init_ms(&s->ioc_status_timer, QEMU_CLOCK_VIRTUAL,
                   ipc_ioc_status_tick, s);
     s->ioc_status_period_ms = getenv("CIC_IOC_PERIOD_MS") ?
-                              atoi(getenv("CIC_IOC_PERIOD_MS")) : 500;
+                              atoi(getenv("CIC_IOC_PERIOD_MS")) : 250;
     /* The capture has no EEPROM image: start erased */
     s->ioc_eeprom = g_malloc(IOC_E2P_SIZE);
     memset(s->ioc_eeprom, 0xff, IOC_E2P_SIZE);
