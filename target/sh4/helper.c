@@ -1016,9 +1016,20 @@ static int get_physical_address(CPUSH4State *env, hwaddr* physical,
 {
     *page_size = TARGET_PAGE_SIZE;
 
+    /*
+     * The instruction in the delay slot of RTE is fetched with the
+     * privilege RTE itself had, although SR has already been restored
+     * (see sh4_cpu_mmu_index).  Without this, returning to user mode from
+     * code in P1 raises an address error whenever the page of the RTE is
+     * not in QEMU's TLB at that moment.
+     */
+    bool privileged = (env->sr & (1u << SR_MD)) ||
+                      (access_type == MMU_INST_FETCH &&
+                       (env->flags & TB_FLAG_DELAY_SLOT_RTE));
+
     /* P1, P2 and P4 areas do not use the TLB */
     if ((address >= 0x80000000 && address < 0xc0000000) || address >= 0xe0000000) {
-        if (!(env->sr & (1u << SR_MD))
+        if (!privileged
                 && (address < 0xe0000000 || address >= 0xe4000000)) {
             {
                 static int unauth_count;
