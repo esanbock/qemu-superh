@@ -45,7 +45,9 @@
  * requests 84 MB with "-n84M".
  */
 #define CIC_RAM_BASE    0x08000000
-#define CIC_RAM_SIZE    (256 * MiB)
+#define CIC_RAM_SIZE        (512 * MiB)
+#define CIC_RAM_LOW_SIZE    (256 * MiB)     /* visible at 0x08000000 */
+#define CIC_RAM_HIGH_BASE   0x58000000      /* the rest */
 #define CIC_FLASH_SIZE  (128 * MiB)
 
 /* QNX startup header values from the CIC IFS */
@@ -70,9 +72,11 @@ struct BMWCICMachineState {
     uint32_t vector;
     bool kernel;
     MemoryRegion ram;
+    MemoryRegion ram2;
     MemoryRegion null_page;
     PCIDevice *fpga;
     uint64_t ram_size;
+    uint64_t ram2_size;
 };
 
 static MemoryRegion *cic_ram_ref;
@@ -273,21 +277,33 @@ static void cic_init(MachineState *machine)
     s->vector = 0xa0000000;
     qemu_register_reset(cic_cpu_reset, s);
 
-    /* 128 MiB RAM at 0x08000000 (29-bit area 2) */
     /*
-     * The real IPL probes the DDR and passes its size to the QNX startup;
-     * the unit is reported to carry 1 GiB.  256 MiB is what fits at
-     * 0x08000000 below the device ranges, and is enough for the main
-     * application to start (with 128 MiB QNX is left with 44 MiB after
-     * the 84 MiB navigation NVRAM reservation).  CIC_RAM_MB overrides it.
+     * DDR.  The SH7785's DDR lives in the 32-bit address space; the 256 MiB
+     * from 0x48000000 are also visible in the 29-bit space at 0x08000000,
+     * where QNX is linked to run.  The CIC's QNX startup takes one RAM
+     * size (the image carries it in a startup-info entry, see below) and
+     * for more than 256 MiB keeps the first 256 MiB at 0x08000000 and
+     * expects the rest at 0x58000000, right after the aliased part.
+     *
+     * The unit is reported to carry 1 GiB, but its drivers take DMA
+     * buffer addresses with the 32-bit mem_offset() call, which fails for
+     * memory above 0x7fffffff, and free memory is handed out from the top;
+     * with 1 GiB the DSP driver does not start.  512 MiB keeps all RAM
+     * below that.  CIC_RAM_MB overrides the size.
      */
     s->ram_size = CIC_RAM_SIZE;
     if (getenv("CIC_RAM_MB")) {
         s->ram_size = (uint64_t)atoi(getenv("CIC_RAM_MB")) * MiB;
     }
-    memory_region_init_ram(&s->ram, NULL, "bmw-cic.ram", s->ram_size,
-                           &error_fatal);
+    memory_region_init_ram(&s->ram, NULL, "bmw-cic.ram",
+                           MIN(s->ram_size, CIC_RAM_LOW_SIZE), &error_fatal);
     memory_region_add_subregion(sysmem, CIC_RAM_BASE, &s->ram);
+    if (s->ram_size > CIC_RAM_LOW_SIZE) {
+        s->ram2_size = s->ram_size - CIC_RAM_LOW_SIZE;
+        memory_region_init_ram(&s->ram2, NULL, "bmw-cic.ram-high",
+                               s->ram2_size, &error_fatal);
+        memory_region_add_subregion(sysmem, CIC_RAM_HIGH_BASE, &s->ram2);
+    }
 
     /*
      * 4 KiB scratch RAM at PA 0 — catches NULL-pointer accesses.
@@ -556,18 +572,10 @@ static void cic_init(MachineState *machine)
                     /*
                      * Start everything the way the real unit does: the
                      * original srv-starter entry, but in the background
-                     * so the shell still comes up.  The display config
-                     * and splash links stand in for what the unit sets
-                     * up from storage we do not emulate.
+                     * so the shell still comes up.  The main application
+                     * links the display configuration and splash picture
+                     * for the display variant itself.
                      */
-                    ENT_BEGIN(4);
-                    S("/etc/splash_narrow.png"); S("/etc/splash.png");
-                    ENT_END();
-                    ENT_BEGIN(4);
-                    S("/etc/system/config/display_narrow.conf");
-                    S("/etc/system/config/display.conf");
-                    ENT_END();
-
                     ENT_EXT(0x24, 30, 6, 5);
                     S("/usr/bin/srv-starter-QNX"); S("srv-starter-QNX");
                     S("-c"); S("/etc/starter.cfg");
