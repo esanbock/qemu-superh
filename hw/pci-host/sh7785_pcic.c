@@ -584,6 +584,21 @@ void sh7785_pcic_preset_target_windows(SH7785PCICState *s,
     pcic_update_dma(s);
 }
 
+void sh7785_pcic_add_dma_passthrough(SH7785PCICState *s,
+                                     uint32_t base, uint64_t size)
+{
+    Object *o = OBJECT(s);
+
+    memory_region_init_alias(&s->dma_extra, o, "sh7785-pcic.dma-extra",
+                             get_system_memory(), base, size);
+    memory_region_add_subregion_overlap(&s->dma_root, base,
+                                        &s->dma_extra, -1);
+    if (getenv("PCIC_DMA_DEBUG")) {
+        fprintf(stderr, "[PCIC] DMA passthrough: PCI 0x%08x size 0x%08" PRIx64
+                " -> local 0x%08x (identity)\n", base, size, base);
+    }
+}
+
 void sh7785_pcic_preset_windows(SH7785PCICState *s,
                                 uint32_t mbr0, uint32_t mbmr0,
                                 uint32_t mbr2, uint32_t mbmr2,

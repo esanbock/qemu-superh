@@ -398,6 +398,15 @@ static void cic_init(MachineState *machine)
         pcic->mbmr_preset[1] = 0x0FFC0000;  /* 256 MiB */
         pcic->mbr[1]  = 0x10000000;
         pcic->mbmr[1] = 0x0FFC0000;
+        /*
+         * The QNX PCI driver sets DMA target0 to 128 MiB (0x08000000-
+         * 0x0FFFFFFF) and target1 to 512 MiB (0x40000000-0x5FFFFFFF).
+         * With 256 MiB low RAM (0x08000000-0x17FFFFFF), addresses
+         * 0x10000000-0x3FFFFFFF fall in a gap.  Bridge it so DMA to
+         * any part of RAM succeeds.
+         */
+        sh7785_pcic_add_dma_passthrough(pcic, 0x10000000,
+                                        0x40000000 - 0x10000000);
         s->carmine = pci_create_simple(pci_bus,
                                        PCI_DEVFN(0, 0), "carmine");
         cic_carmine_ref = s->carmine;

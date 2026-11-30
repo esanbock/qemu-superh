@@ -33,6 +33,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/bswap.h"
+#include "qemu/timer.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/irq.h"
 #include "hw/core/qdev-properties.h"
@@ -63,6 +64,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(KSZ8841State, KSZ8841_PCI)
 #define KS_PHY1IHR          0x4d6
 #define KS_P1ANAR           0x4d8
 #define KS_P1ANLPR          0x4da
+#define KS_SWITCH_IER       0x4a0
+#define KS_SWITCH_ISR       0x4a2
 #define KS_P1SR             0x514
 
 #define DMA_ENABLE          0x00000001
@@ -104,6 +107,10 @@ struct KSZ8841State {
     bool rx_stopped;
     uint8_t tx_frame[KSZ_MAX_FRAME];
     unsigned tx_len;
+    bool link_notified;
+    QEMUTimer *tx_poll_timer;
+    unsigned tx_poll_count;
+    QEMUTimer *phy_link_timer;   /* delayed INT_PHY after PHY negotiation */
 };
 
 /* KSZ8841_DEBUG=1 in the environment logs register writes and frames */
@@ -145,17 +152,24 @@ static void ksz_soft_reset(KSZ8841State *s)
         s->reg[KS_MAC_ADDR + i] = s->conf.macaddr.a[5 - i];
     }
     stw_le_p(s->reg + KS_MEM_INFO, 0x1010);     /* memory self tests done */
-    stw_le_p(s->reg + KS_CHIP_ID, 0x8812);      /* KSZ8841, revision 1 */
+    stw_le_p(s->reg + KS_CHIP_ID, 0x8813);      /* KSZ8841, rev 1, started */
     stw_le_p(s->reg + KS_P1MBCR, 0x3100);       /* autoneg, 100 Mbit, FD */
-    stw_le_p(s->reg + KS_P1MBSR, 0x782d);       /* link up, autoneg done */
+    stw_le_p(s->reg + KS_P1MBSR, 0x7809);       /* link DOWN, autoneg busy */
     stw_le_p(s->reg + KS_PHY1ILR, 0x1430);
     stw_le_p(s->reg + KS_PHY1IHR, 0x0022);
     stw_le_p(s->reg + KS_P1ANAR, 0x05e1);
     stw_le_p(s->reg + KS_P1ANLPR, 0x45e1);
-    stw_le_p(s->reg + KS_P1SR, 0x066f);         /* link good, 100 Mbit, FD */
+    stw_le_p(s->reg + 0x500, 0x0006);            /* port TX + RX enable */
+    stw_le_p(s->reg + KS_P1SR, 0x0000);         /* link DOWN initially */
     s->tx_cur = s->rx_cur = 0;
     s->rx_stopped = false;
     s->tx_len = 0;
+    if (s->tx_poll_timer) {
+        timer_del(s->tx_poll_timer);
+    }
+    if (s->phy_link_timer) {
+        timer_del(s->phy_link_timer);
+    }
     ksz_update_irq(s);
 }
 
@@ -189,7 +203,7 @@ static void ksz_write_status(KSZ8841State *s, uint32_t addr, uint32_t status)
     pci_dma_write(&s->dev, addr, &v, sizeof(v));
 }
 
-static void ksz_transmit(KSZ8841State *s)
+static void ksz_transmit_inner(KSZ8841State *s, bool log)
 {
     uint32_t base = ksz_r32(s, KS_DMA_TX_ADDR) & ~3u;
     uint32_t d[4];
@@ -198,7 +212,16 @@ static void ksz_transmit(KSZ8841State *s)
     if (!(ksz_r32(s, KS_DMA_TX_CTRL) & DMA_ENABLE)) {
         return;
     }
-    KSZ_DPRINTF("tx start: cur %08x base %08x\n", s->tx_cur, base);
+    if (log) {
+        KSZ_DPRINTF("tx start: cur %08x base %08x\n", s->tx_cur, base);
+    }
+    if (!log && (++s->tx_poll_count % 500) == 0 && s->tx_cur) {
+        if (ksz_read_desc(s, s->tx_cur, d)) {
+            KSZ_DPRINTF("tx poll #%u: desc @%08x = %08x %08x %08x %08x\n",
+                        s->tx_poll_count, s->tx_cur,
+                        d[0], d[1], d[2], d[3]);
+        }
+    }
     while (limit-- && ksz_read_desc(s, s->tx_cur, d) && (d[0] & DESC_OWN)) {
         unsigned n = d[1] & DESC_SIZE_MASK;
 
@@ -225,12 +248,56 @@ static void ksz_transmit(KSZ8841State *s)
     }
 }
 
+#define TX_POLL_NS  (NANOSECONDS_PER_SECOND / 100)  /* 10 ms */
+#define PHY_LINK_DELAY_NS  (200 * NANOSECONDS_PER_SECOND / 1000)  /* 200 ms */
+
+static void ksz_transmit(KSZ8841State *s) { ksz_transmit_inner(s, true); }
+
+static void ksz_phy_link_up(void *opaque)
+{
+    KSZ8841State *s = opaque;
+
+    if (s->link_notified) {
+        return;
+    }
+    s->link_notified = true;
+    KSZ_DPRINTF("phy_link_timer: link UP, firing INT_PHY\n");
+    stw_le_p(s->reg + KS_P1MBSR, 0x782d);     /* link up, autoneg done */
+    stw_le_p(s->reg + KS_P1SR, 0x066f);        /* link good, 100 Mbit FD */
+    stw_le_p(s->reg + KS_SWITCH_ISR,
+             lduw_le_p(s->reg + KS_SWITCH_ISR) | 0x8000);
+    ksz_raise(s, INT_PHY);
+}
+
+static void ksz_tx_poll(void *opaque)
+{
+    KSZ8841State *s = opaque;
+
+    if (ksz_r32(s, KS_DMA_TX_CTRL) & DMA_ENABLE) {
+        ksz_transmit_inner(s, false);
+        timer_mod(s->tx_poll_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TX_POLL_NS);
+    }
+}
+
+static void ksz_tx_poll_arm(KSZ8841State *s)
+{
+    if (ksz_r32(s, KS_DMA_TX_CTRL) & DMA_ENABLE) {
+        timer_mod(s->tx_poll_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TX_POLL_NS);
+    } else {
+        timer_del(s->tx_poll_timer);
+    }
+}
+
 static bool ksz_can_receive(NetClientState *nc)
 {
     KSZ8841State *s = qemu_get_nic_opaque(nc);
     uint32_t d[4];
 
     if (!(ksz_r32(s, KS_DMA_RX_CTRL) & DMA_ENABLE) || !s->rx_cur) {
+        KSZ_DPRINTF("can_receive: NO (ctrl=%08x cur=%08x)\n",
+                    ksz_r32(s, KS_DMA_RX_CTRL), s->rx_cur);
         return false;
     }
     /*
@@ -243,7 +310,10 @@ static bool ksz_can_receive(NetClientState *nc)
     if (s->rx_stopped) {
         if (ksz_read_desc(s, s->rx_cur, d) && (d[0] & DESC_OWN)) {
             s->rx_stopped = false;
+            KSZ_DPRINTF("can_receive: resumed (desc %08x)\n", s->rx_cur);
         } else {
+            KSZ_DPRINTF("can_receive: STOPPED (cur=%08x d0=%08x)\n",
+                        s->rx_cur, d[0]);
             return false;
         }
     }
@@ -286,6 +356,37 @@ static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
 
     KSZ_DPRINTF("rx frame %zu bytes, ctrl %08x cur %08x stopped %d\n", size,
                 ksz_r32(s, KS_DMA_RX_CTRL), s->rx_cur, s->rx_stopped);
+    if (size >= 14) {
+        uint16_t ethertype = (buf[12] << 8) | buf[13];
+        KSZ_DPRINTF("  dst=%02x:%02x:%02x:%02x:%02x:%02x "
+                    "src=%02x:%02x:%02x:%02x:%02x:%02x type=%04x\n",
+                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
+                    buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
+                    ethertype);
+        if (ethertype == 0x0806 && size >= 42) {
+            uint16_t arp_op = (buf[20] << 8) | buf[21];
+            KSZ_DPRINTF("  ARP: op=%d spa=%d.%d.%d.%d tpa=%d.%d.%d.%d\n",
+                        arp_op,
+                        buf[28], buf[29], buf[30], buf[31],
+                        buf[38], buf[39], buf[40], buf[41]);
+            if (arp_op == 1) {
+                uint8_t reply[42];
+                memcpy(reply, buf + 6, 6);         /* dst = sender's MAC */
+                memcpy(reply + 6, s->conf.macaddr.a, 6);  /* src = our MAC */
+                reply[12] = 0x08; reply[13] = 0x06;       /* ARP */
+                reply[14] = 0x00; reply[15] = 0x01;       /* hw = ethernet */
+                reply[16] = 0x08; reply[17] = 0x00;       /* proto = IPv4 */
+                reply[18] = 6; reply[19] = 4;             /* hw/proto len */
+                reply[20] = 0x00; reply[21] = 0x02;       /* op = reply */
+                memcpy(reply + 22, s->conf.macaddr.a, 6); /* sender MAC */
+                memcpy(reply + 28, buf + 38, 4);           /* sender IP = tpa */
+                memcpy(reply + 32, buf + 6, 6);           /* target MAC */
+                memcpy(reply + 38, buf + 28, 4);          /* target IP = spa */
+                KSZ_DPRINTF("  injecting ARP reply\n");
+                qemu_send_packet(qemu_get_queue(s->nic), reply, 42);
+            }
+        }
+    }
     if (!ksz_can_receive(nc)) {
         return 0;
     }
@@ -328,15 +429,21 @@ static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
 static uint64_t ksz_mmio_read(void *opaque, hwaddr addr, unsigned size)
 {
     KSZ8841State *s = opaque;
+    uint64_t val;
 
     if (addr + size > KSZ_REG_SIZE) {
         return 0;
     }
     switch (size) {
-    case 1:  return s->reg[addr];
-    case 2:  return lduw_le_p(s->reg + addr);
-    default: return ldl_le_p(s->reg + addr);
+    case 1:  val = s->reg[addr]; break;
+    case 2:  val = lduw_le_p(s->reg + addr); break;
+    default: val = ldl_le_p(s->reg + addr); break;
     }
+    if (addr >= 0x4a0 && addr < 0x520) {
+        KSZ_DPRINTF("R%u %03x => %08x\n", size,
+                    (unsigned)addr, (unsigned)val);
+    }
+    return val;
 }
 
 static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
@@ -380,6 +487,7 @@ static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
     case KS_DMA_TX_START:
     case KS_DMA_TX_CTRL:
         ksz_transmit(s);
+        ksz_tx_poll_arm(s);
         break;
     case KS_DMA_RX_START:
     case KS_DMA_RX_CTRL:
@@ -390,6 +498,13 @@ static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
         break;
     case KS_INT_ENABLE:
         ksz_update_irq(s);
+        if (!s->link_notified &&
+            (ksz_r32(s, KS_INT_ENABLE) & INT_PHY)) {
+            KSZ_DPRINTF("arming phy_link_timer (200ms)\n");
+            timer_mod(s->phy_link_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      PHY_LINK_DELAY_NS);
+        }
         break;
     default:
         break;
@@ -397,9 +512,13 @@ static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
     if (addr == KS_GLOBAL_CTRL && (val & 1)) {
         ksz_soft_reset(s);
     } else if (addr == KS_P1MBCR) {
-        /* restart autonegotiation and reset complete at once */
-        stw_le_p(s->reg + KS_P1MBCR,
-                 lduw_le_p(s->reg + KS_P1MBCR) & ~0x8200);
+        /* restart autoneg, power-down: clear at once (emulated PHY is
+           always on and always completes negotiation instantly). */
+        uint16_t v = lduw_le_p(s->reg + KS_P1MBCR) & ~0x8a00;
+        stw_le_p(s->reg + KS_P1MBCR, v);
+        if (val & 0x0800) {
+            KSZ_DPRINTF("ignoring PHY power-down (emulated PHY always on)\n");
+        }
     }
 }
 
@@ -430,6 +549,9 @@ static void ksz_realize(PCIDevice *dev, Error **errp)
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
     qdev_init_gpio_out(DEVICE(dev), &s->irq, 1);
 
+    s->tx_poll_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ksz_tx_poll, s);
+    s->phy_link_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ksz_phy_link_up, s);
+
     qemu_macaddr_default_if_unset(&s->conf.macaddr);
     s->nic = qemu_new_nic(&ksz_net_info, &s->conf,
                           object_get_typename(OBJECT(dev)), DEVICE(dev)->id,
@@ -442,6 +564,8 @@ static void ksz_exit(PCIDevice *dev)
 {
     KSZ8841State *s = KSZ8841_PCI(dev);
 
+    timer_free(s->tx_poll_timer);
+    timer_free(s->phy_link_timer);
     qemu_del_nic(s->nic);
 }
 

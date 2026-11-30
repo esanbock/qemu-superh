@@ -29,7 +29,7 @@ struct SH7785PCICState {
     MemoryRegion regs, mem0, mem1, mem2, io;
     MemoryRegion pci_mem, pci_io;
     AddressSpace as_mem, as_io;
-    MemoryRegion dma_root, dma_win[2];
+    MemoryRegion dma_root, dma_win[2], dma_extra;
     AddressSpace dma_as;
 
     uint8_t config[256];        /* the PCIC's own configuration header */
@@ -50,6 +50,13 @@ void sh7785_pcic_preset_target(SH7785PCICState *s, uint32_t mbar0);
 void sh7785_pcic_preset_target_windows(SH7785PCICState *s,
                                        uint32_t lsr0, uint32_t lar0,
                                        uint32_t lsr1, uint32_t lar1);
+
+/* Add an extra identity-mapped DMA passthrough for addresses the guest's
+ * configured target windows do not cover (e.g. the gap between target0
+ * and target1 on CIC boards with 256+ MiB low RAM).  Priority is below
+ * the guest-configured windows so it never overrides them. */
+void sh7785_pcic_add_dma_passthrough(SH7785PCICState *s,
+                                     uint32_t base, uint64_t size);
 
 /* Preset PCI memory/IO windows as the IPL would configure them */
 void sh7785_pcic_preset_windows(SH7785PCICState *s,
