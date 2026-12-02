@@ -36,6 +36,7 @@
 #include "system/blockdev.h"
 #include "hw/block/flash.h"
 #include "hw/core/irq.h"
+#include "hw/core/qdev-properties.h"
 #include "system/address-spaces.h"
 #include "system/reset.h"
 #include "qemu/timer.h"
@@ -444,7 +445,20 @@ static void cic_init(MachineState *machine)
          */
         {
             PCIDevice *eth = pci_new(PCI_DEVFN(5, 0), "ksz8841-pci");
+            NetClientState *diag = qemu_find_netdev("diag");
 
+            /*
+             * The real CIC uses a 2-port Micrel KSZ8842 (dual MAC): en0 is the
+             * link-local port, en1 (160.48.199.99 = front.l6.bmw) is the
+             * diagnostic port.  When a second backend named "diag" is present,
+             * model the 8842 so the coded firmware brings en1 up and its
+             * telnetd becomes reachable, exactly as on the car.  Otherwise the
+             * device stays a single-port 8841 (en0 only).
+             */
+            if (diag) {
+                qdev_prop_set_bit(DEVICE(eth), "dual", true);
+                qdev_prop_set_netdev(DEVICE(eth), "netdev2", diag);
+            }
             qemu_configure_nic_device(DEVICE(eth), true, NULL);
             pci_realize_and_unref(eth, pci_bus, &error_fatal);
             qdev_connect_gpio_out(DEVICE(eth), 0,

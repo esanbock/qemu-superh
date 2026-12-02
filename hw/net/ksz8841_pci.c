@@ -68,6 +68,23 @@ OBJECT_DECLARE_SIMPLE_TYPE(KSZ8841State, KSZ8841_PCI)
 #define KS_SWITCH_ISR       0x4a2
 #define KS_P1SR             0x514
 
+/*
+ * Port 2 (en1) register mirror for the 2-port KSZ8842 in dual-MAC mode.
+ * The MII-register group is +0x10 from port 1; the port-control group is
+ * +0x20.  There is still only ONE DMA engine, interrupt and station address.
+ * The two host ports are demultiplexed by MAC address, not by a tail tag:
+ * the driver leaves the switch's tail-tag mode off, so TX frames carry no
+ * trailing port byte (verified on the wire).  TX is routed by source MAC
+ * (en0 = station address, en1 = station + 1); RX carries the ingress port
+ * in the receive-descriptor status (bits [21:20]).
+ */
+#define KS_P2MBCR           0x4e0
+#define KS_P2MBSR           0x4e2
+#define KS_P2ANAR           0x4e8
+#define KS_P2ANLPR          0x4ea
+#define KS_P2CR1            0x520
+#define KS_P2SR             0x534
+
 #define DMA_ENABLE          0x00000001
 #define DMA_RX_MULTICAST    0x00000002
 #define DMA_RX_PROMISCUOUS  0x00000004
@@ -111,6 +128,15 @@ struct KSZ8841State {
     QEMUTimer *tx_poll_timer;
     unsigned tx_poll_count;
     QEMUTimer *phy_link_timer;   /* delayed INT_PHY after PHY negotiation */
+
+    /*
+     * Second host port (en1) for the 2-port KSZ8842 "dual MAC" mode.  One
+     * shared DMA engine and interrupt feed both ports; a frame's port is
+     * selected by source MAC on TX and reported in the RX descriptor status.
+     */
+    bool dual;
+    NICState *nic2;
+    NICConf conf2;
 };
 
 /* KSZ8841_DEBUG=1 in the environment logs register writes and frames */
@@ -161,6 +187,14 @@ static void ksz_soft_reset(KSZ8841State *s)
     stw_le_p(s->reg + KS_P1ANLPR, 0x45e1);
     stw_le_p(s->reg + 0x500, 0x0006);            /* port TX + RX enable */
     stw_le_p(s->reg + KS_P1SR, 0x0000);         /* link DOWN initially */
+    if (s->dual) {
+        stw_le_p(s->reg + KS_P2MBCR, 0x3100);
+        stw_le_p(s->reg + KS_P2MBSR, 0x7809);
+        stw_le_p(s->reg + KS_P2ANAR, 0x05e1);
+        stw_le_p(s->reg + KS_P2ANLPR, 0x45e1);
+        stw_le_p(s->reg + KS_P2CR1, 0x0006);     /* port-2 TX + RX enable */
+        stw_le_p(s->reg + KS_P2SR, 0x0000);      /* link DOWN initially */
+    }
     s->tx_cur = s->rx_cur = 0;
     s->rx_stopped = false;
     s->tx_len = 0;
@@ -203,6 +237,37 @@ static void ksz_write_status(KSZ8841State *s, uint32_t addr, uint32_t status)
     pci_dma_write(&s->dev, addr, &v, sizeof(v));
 }
 
+/*
+ * Send the assembled TX frame.  In 2-port mode the driver does NOT use the
+ * switch's tail-tag mode, so the frame carries no egress-port byte; steer it
+ * to the matching host port by its source MAC instead (en0 = the station
+ * address, en1 = the station address with its low byte incremented).
+ */
+static void ksz_tx_emit(KSZ8841State *s)
+{
+    NetClientState *q = qemu_get_queue(s->nic);
+
+    if (s->dual && s->nic2 && s->tx_len >= 12) {
+        const uint8_t *src = s->tx_frame + 6;
+        bool is_en0 = true;
+        int i;
+
+        for (i = 0; i < 6; i++) {
+            if (src[i] != s->reg[KS_MAC_ADDR + 5 - i]) {
+                is_en0 = false;
+                break;
+            }
+        }
+        if (!is_en0) {
+            q = qemu_get_queue(s->nic2);
+        }
+        KSZ_DPRINTF("tx_emit len=%u src=%02x:%02x:%02x:%02x:%02x:%02x -> %s\n",
+                    s->tx_len, src[0], src[1], src[2], src[3], src[4], src[5],
+                    is_en0 ? "en0" : "en1");
+    }
+    qemu_send_packet(q, s->tx_frame, s->tx_len);
+}
+
 static void ksz_transmit_inner(KSZ8841State *s, bool log)
 {
     uint32_t base = ksz_r32(s, KS_DMA_TX_ADDR) & ~3u;
@@ -237,8 +302,7 @@ static void ksz_transmit_inner(KSZ8841State *s, bool log)
         }
         if (d[1] & DESC_TX_LAST) {
             if (s->tx_len) {
-                qemu_send_packet(qemu_get_queue(s->nic), s->tx_frame,
-                                 s->tx_len);
+                ksz_tx_emit(s);
             }
             s->tx_len = 0;
             ksz_raise(s, INT_TX);
@@ -264,6 +328,10 @@ static void ksz_phy_link_up(void *opaque)
     KSZ_DPRINTF("phy_link_timer: link UP, firing INT_PHY\n");
     stw_le_p(s->reg + KS_P1MBSR, 0x782d);     /* link up, autoneg done */
     stw_le_p(s->reg + KS_P1SR, 0x066f);        /* link good, 100 Mbit FD */
+    if (s->dual) {
+        stw_le_p(s->reg + KS_P2MBSR, 0x782d);
+        stw_le_p(s->reg + KS_P2SR, 0x066f);
+    }
     stw_le_p(s->reg + KS_SWITCH_ISR,
              lduw_le_p(s->reg + KS_SWITCH_ISR) | 0x8000);
     ksz_raise(s, INT_PHY);
@@ -320,7 +388,7 @@ static bool ksz_can_receive(NetClientState *nc)
     return true;
 }
 
-static bool ksz_accept(KSZ8841State *s, const uint8_t *buf)
+static bool ksz_accept(KSZ8841State *s, int port, const uint8_t *buf)
 {
     uint32_t ctrl = ksz_r32(s, KS_DMA_RX_CTRL);
     int i;
@@ -338,59 +406,66 @@ static bool ksz_accept(KSZ8841State *s, const uint8_t *buf)
         return false;
     }
     for (i = 0; i < 6; i++) {
-        if (buf[i] != s->reg[KS_MAC_ADDR + 5 - i]) {
+        uint8_t mac = s->reg[KS_MAC_ADDR + 5 - i];
+
+        if (port == 1 && i == 5) {
+            mac++;      /* en1's MAC = en0's with the low byte incremented */
+        }
+        if (buf[i] != mac) {
             return false;
         }
     }
     return true;
 }
 
-static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
-                           size_t size)
+static ssize_t ksz_receive_port(KSZ8841State *s, int port,
+                                const uint8_t *buf, size_t size)
 {
-    KSZ8841State *s = qemu_get_nic_opaque(nc);
+    NetClientState *q = (port == 1 && s->nic2) ? qemu_get_queue(s->nic2)
+                                               : qemu_get_queue(s->nic);
     uint32_t base = ksz_r32(s, KS_DMA_RX_ADDR) & ~3u;
+    uint32_t portbits = s->dual ? ((uint32_t)(port + 1) << 20) : 0;
     uint8_t frame[KSZ_MAX_FRAME];
     uint32_t d[4], first = DESC_RX_FIRST;
     size_t len, done = 0;
 
-    KSZ_DPRINTF("rx frame %zu bytes, ctrl %08x cur %08x stopped %d\n", size,
-                ksz_r32(s, KS_DMA_RX_CTRL), s->rx_cur, s->rx_stopped);
+    KSZ_DPRINTF("rx[en%d] frame %zu bytes, ctrl %08x cur %08x stopped %d\n",
+                port, size, ksz_r32(s, KS_DMA_RX_CTRL), s->rx_cur,
+                s->rx_stopped);
     if (size >= 14) {
         uint16_t ethertype = (buf[12] << 8) | buf[13];
-        KSZ_DPRINTF("  dst=%02x:%02x:%02x:%02x:%02x:%02x "
-                    "src=%02x:%02x:%02x:%02x:%02x:%02x type=%04x\n",
-                    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
-                    buf[6], buf[7], buf[8], buf[9], buf[10], buf[11],
-                    ethertype);
+
         if (ethertype == 0x0806 && size >= 42) {
             uint16_t arp_op = (buf[20] << 8) | buf[21];
-            KSZ_DPRINTF("  ARP: op=%d spa=%d.%d.%d.%d tpa=%d.%d.%d.%d\n",
-                        arp_op,
-                        buf[28], buf[29], buf[30], buf[31],
-                        buf[38], buf[39], buf[40], buf[41]);
+
             if (arp_op == 1) {
                 uint8_t reply[42];
-                memcpy(reply, buf + 6, 6);         /* dst = sender's MAC */
-                memcpy(reply + 6, s->conf.macaddr.a, 6);  /* src = our MAC */
+                uint8_t smac[6];
+
+                memcpy(smac, s->conf.macaddr.a, 6);
+                if (port == 1) {
+                    smac[5]++;                         /* en1's MAC */
+                }
+                memcpy(reply, buf + 6, 6);             /* dst = sender's MAC */
+                memcpy(reply + 6, smac, 6);            /* src = our MAC */
                 reply[12] = 0x08; reply[13] = 0x06;       /* ARP */
                 reply[14] = 0x00; reply[15] = 0x01;       /* hw = ethernet */
                 reply[16] = 0x08; reply[17] = 0x00;       /* proto = IPv4 */
                 reply[18] = 6; reply[19] = 4;             /* hw/proto len */
                 reply[20] = 0x00; reply[21] = 0x02;       /* op = reply */
-                memcpy(reply + 22, s->conf.macaddr.a, 6); /* sender MAC */
-                memcpy(reply + 28, buf + 38, 4);           /* sender IP = tpa */
+                memcpy(reply + 22, smac, 6);              /* sender MAC */
+                memcpy(reply + 28, buf + 38, 4);          /* sender IP = tpa */
                 memcpy(reply + 32, buf + 6, 6);           /* target MAC */
                 memcpy(reply + 38, buf + 28, 4);          /* target IP = spa */
-                KSZ_DPRINTF("  injecting ARP reply\n");
-                qemu_send_packet(qemu_get_queue(s->nic), reply, 42);
+                KSZ_DPRINTF("  injecting ARP reply on en%d\n", port);
+                qemu_send_packet(q, reply, 42);
             }
         }
     }
-    if (!ksz_can_receive(nc)) {
+    if (!ksz_can_receive(qemu_get_queue(s->nic))) {
         return 0;
     }
-    if (size < 6 || size > sizeof(frame) - 4 || !ksz_accept(s, buf)) {
+    if (size < 6 || size > sizeof(frame) - 4 || !ksz_accept(s, port, buf)) {
         return size;
     }
     /* pad to the minimum frame and append room for the FCS */
@@ -413,7 +488,8 @@ static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
         pci_dma_write(&s->dev, d[2], frame + done, n);
         done += n;
         ksz_write_status(s, s->rx_cur,
-                         first | (done == len ? DESC_RX_LAST | len : 0) |
+                         portbits | first |
+                         (done == len ? DESC_RX_LAST | len : 0) |
                          (is_multicast_ether_addr(buf) ? DESC_RX_MULTICAST
                                                        : 0));
         first = 0;
@@ -424,6 +500,15 @@ static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
     }
     ksz_raise(s, INT_RX);
     return size;
+}
+
+static ssize_t ksz_receive(NetClientState *nc, const uint8_t *buf,
+                           size_t size)
+{
+    KSZ8841State *s = qemu_get_nic_opaque(nc);
+    int port = (s->nic2 && nc == qemu_get_queue(s->nic2)) ? 1 : 0;
+
+    return ksz_receive_port(s, port, buf, size);
 }
 
 static uint64_t ksz_mmio_read(void *opaque, hwaddr addr, unsigned size)
@@ -468,6 +553,12 @@ static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
         return;         /* PHY status and IDs are read-only */
     }
     if (addr >= KS_P1SR && addr < KS_P1SR + 2) {
+        return;
+    }
+    if (s->dual && addr >= KS_P2MBSR && addr < KS_P2ANAR) {
+        return;         /* port-2 PHY status and IDs are read-only */
+    }
+    if (s->dual && addr >= KS_P2SR && addr < KS_P2SR + 2) {
         return;
     }
     switch (size) {
@@ -519,6 +610,9 @@ static void ksz_mmio_write(void *opaque, hwaddr addr, uint64_t val,
         if (val & 0x0800) {
             KSZ_DPRINTF("ignoring PHY power-down (emulated PHY always on)\n");
         }
+    } else if (s->dual && addr == KS_P2MBCR) {
+        uint16_t v = lduw_le_p(s->reg + KS_P2MBCR) & ~0x8a00;
+        stw_le_p(s->reg + KS_P2MBCR, v);
     }
 }
 
@@ -557,6 +651,26 @@ static void ksz_realize(PCIDevice *dev, Error **errp)
                           object_get_typename(OBJECT(dev)), DEVICE(dev)->id,
                           &DEVICE(dev)->mem_reentrancy_guard, s);
     qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
+
+    if (s->dual) {
+        /* Advertise the 2-port part so the driver creates en1 as well. */
+        pci_set_word(dev->config + PCI_DEVICE_ID, 0x8842);
+        pci_set_word(dev->config + PCI_SUBSYSTEM_ID, 0x8842);
+        /*
+         * en1's MAC is en0's with the low byte incremented (the driver
+         * derives it the same way); keep the host side consistent so RX
+         * filtering and the ARP helper use the right address.
+         */
+        s->conf2.macaddr = s->conf.macaddr;
+        s->conf2.macaddr.a[5]++;
+        s->nic2 = qemu_new_nic(&ksz_net_info, &s->conf2,
+                               object_get_typename(OBJECT(dev)),
+                               DEVICE(dev)->id,
+                               &DEVICE(dev)->mem_reentrancy_guard, s);
+        qemu_format_nic_info_str(qemu_get_queue(s->nic2),
+                                 s->conf2.macaddr.a);
+    }
+
     ksz_soft_reset(s);
 }
 
@@ -567,6 +681,9 @@ static void ksz_exit(PCIDevice *dev)
     timer_free(s->tx_poll_timer);
     timer_free(s->phy_link_timer);
     qemu_del_nic(s->nic);
+    if (s->nic2) {
+        qemu_del_nic(s->nic2);
+    }
 }
 
 static void ksz_reset(DeviceState *dev)
@@ -576,6 +693,9 @@ static void ksz_reset(DeviceState *dev)
 
 static const Property ksz_properties[] = {
     DEFINE_NIC_PROPERTIES(KSZ8841State, conf),
+    DEFINE_PROP_NETDEV("netdev2", KSZ8841State, conf2.peers),
+    DEFINE_PROP_MACADDR("mac2", KSZ8841State, conf2.macaddr),
+    DEFINE_PROP_BOOL("dual", KSZ8841State, dual, false),
 };
 
 static void ksz_class_init(ObjectClass *klass, const void *data)
