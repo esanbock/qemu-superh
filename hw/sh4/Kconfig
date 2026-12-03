@@ -56,3 +56,11 @@ config BMW_CIC
     select PFLASH_CFI02
     select IDE_BUS
     select IDE_DEV
+
+config BMW_COMBOX
+    bool
+    default y
+    depends on SH4
+    select SH7785
+    select KSZ8841_PCI
+    select PFLASH_CFI02
