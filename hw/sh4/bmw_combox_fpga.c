@@ -69,6 +69,46 @@ static const struct {
     { FPGA_SPI_ID, { 0x09, 0x00, 0x02, 0x00, 0x04, 0x24, 0x3a, 0x00 } },
 };
 
+/*
+ * MLB core at 0x080000 (dev-mlb, the same driver as in the CIC): the link
+ * to the MOST network controller (INIC).  A set of "modules", each a
+ * one-way message pipe with a 32-byte register block from 0x080020:
+ *
+ *   +0x00  data FIFO, 32-bit words
+ *   +0x04  tag: bit 18 first chunk of a message, bit 17 chunk valid,
+ *          bit 16 last chunk, bit 19 error, low 16 bits words in the chunk
+ *   +0x08  channel
+ *   +0x0c  configuration: type << 24 | buffers << 16 | FIFO words.  Zero
+ *          ends the module list.
+ *   +0x18  interrupt source, bit 0; write 1 to clear
+ *   +0x1c  interrupt enable
+ *
+ * The firmware uses mod1 for INIC port messages (it starts with the sync
+ * command 00 03 02 18 80) and mod3 for Ethernet-over-MOST packets from
+ * io-pkt-mlb, so the modules are control rx/tx, then asynchronous rx/tx.
+ * The sizes are assumptions.  Nothing answers yet: there is no INIC model.
+ */
+#define FPGA_MLB_BASE       0x080000
+#define FPGA_MLB_SIZE       0x001000
+#define MLB_NUM_MODULES     4
+#define MLB_FIFO_WORDS      512
+#define MLB_MOD_BASE        0x20
+#define MLB_MOD_SIZE        0x20
+#define MLB_MOD_DATA        0x00
+#define MLB_MOD_TAG         0x04
+#define MLB_MOD_CHANNEL     0x08
+#define MLB_MOD_CONFIG      0x0c
+#define MLB_MOD_INT_SOURCE  0x18
+#define MLB_MOD_INT_ENABLE  0x1c
+#define MLB_TYPE_CTRL_RX    0x01
+#define MLB_TYPE_ASYNC_RX   0x02
+#define MLB_TYPE_CTRL_TX    0x10
+#define MLB_TYPE_ASYNC_TX   0x20
+
+static const uint8_t mlb_types[MLB_NUM_MODULES] = {
+    MLB_TYPE_CTRL_RX, MLB_TYPE_CTRL_TX, MLB_TYPE_ASYNC_RX, MLB_TYPE_ASYNC_TX,
+};
+
 OBJECT_DECLARE_SIMPLE_TYPE(ComboxFpgaState, COMBOX_FPGA)
 
 struct ComboxFpgaState {
@@ -78,6 +118,15 @@ struct ComboxFpgaState {
     uint32_t bar0_preset;
     qemu_irq irl;           /* 0 = idle, n + 1 = IRL code n */
     uint32_t pending;       /* bit n: source n asserted */
+    /* MLB modules */
+    struct {
+        uint32_t chan, int_source, int_enable;
+        uint32_t tx[MLB_FIFO_WORDS];
+        unsigned tx_len;
+        uint32_t rx[MLB_FIFO_WORDS];
+        unsigned rx_len, rx_pos;
+        uint32_t rx_tag;
+    } mlb[MLB_NUM_MODULES];
     bool log;
 };
 
@@ -111,6 +160,76 @@ static void combox_fpga_log(ComboxFpgaState *s, const char *op, hwaddr addr,
             current_cpu ? cpu_env(current_cpu)->pr : 0);
 }
 
+
+static void mlb_update_irq(ComboxFpgaState *s)
+{
+    int level = 0;
+
+    for (int i = 0; i < MLB_NUM_MODULES; i++) {
+        level |= s->mlb[i].int_source & s->mlb[i].int_enable & 1;
+    }
+    combox_fpga_irq_in(s, COMBOX_FPGA_IRQ_MLB, level);
+}
+
+static bool mlb_read(ComboxFpgaState *s, uint32_t off, uint32_t *val)
+{
+    unsigned n = (off - MLB_MOD_BASE) / MLB_MOD_SIZE;
+
+    if (off < MLB_MOD_BASE) {
+        return false;
+    }
+    if (n >= MLB_NUM_MODULES) {
+        *val = 0;           /* no more modules */
+        return true;
+    }
+    switch (off & (MLB_MOD_SIZE - 1)) {
+    case MLB_MOD_DATA:
+        *val = s->mlb[n].rx_pos < s->mlb[n].rx_len ?
+               s->mlb[n].rx[s->mlb[n].rx_pos++] : 0;
+        break;
+    case MLB_MOD_TAG:           *val = s->mlb[n].rx_tag; break;
+    case MLB_MOD_CHANNEL:       *val = s->mlb[n].chan; break;
+    case MLB_MOD_CONFIG:
+        *val = mlb_types[n] << 24 | 4 << 16 | MLB_FIFO_WORDS;
+        break;
+    case MLB_MOD_INT_SOURCE:    *val = s->mlb[n].int_source; break;
+    case MLB_MOD_INT_ENABLE:    *val = s->mlb[n].int_enable; break;
+    default:                    *val = 0; break;
+    }
+    return true;
+}
+
+static void mlb_write(ComboxFpgaState *s, uint32_t off, uint32_t val)
+{
+    unsigned n = (off - MLB_MOD_BASE) / MLB_MOD_SIZE;
+
+    if (off < MLB_MOD_BASE || n >= MLB_NUM_MODULES) {
+        return;
+    }
+    switch (off & (MLB_MOD_SIZE - 1)) {
+    case MLB_MOD_DATA:
+        if (s->mlb[n].tx_len < MLB_FIFO_WORDS) {
+            s->mlb[n].tx[s->mlb[n].tx_len++] = val;
+        }
+        return;
+    case MLB_MOD_TAG:
+        fprintf(stderr, "[CBX-MLB] mod%u tx tag 0x%08x:", n, val);
+        for (unsigned i = 0; i < MIN(s->mlb[n].tx_len, 24); i++) {
+            fprintf(stderr, " %08x", s->mlb[n].tx[i]);
+        }
+        fprintf(stderr, "\n");
+        s->mlb[n].tx_len = 0;
+        s->mlb[n].int_source |= 1;      /* sent */
+        break;
+    case MLB_MOD_CHANNEL:       s->mlb[n].chan = val; break;
+    case MLB_MOD_INT_SOURCE:    s->mlb[n].int_source &= ~val; break;
+    case MLB_MOD_INT_ENABLE:    s->mlb[n].int_enable = val; break;
+    default:
+        return;
+    }
+    mlb_update_irq(s);
+}
+
 static uint64_t combox_fpga_read(void *opaque, hwaddr addr, unsigned size)
 {
     ComboxFpgaState *s = opaque;
@@ -120,6 +239,9 @@ static uint64_t combox_fpga_read(void *opaque, hwaddr addr, unsigned size)
         if (combox_fpga_ids[i].reg == (addr & ~3) && val < 8) {
             val = combox_fpga_ids[i].id[val];
         }
+    }
+    if (addr >= FPGA_MLB_BASE && addr < FPGA_MLB_BASE + FPGA_MLB_SIZE) {
+        mlb_read(s, (addr & ~3) - FPGA_MLB_BASE, &val);
     }
     val >>= (addr & 3) * 8;
     if (size < 4) {
@@ -145,6 +267,8 @@ static void combox_fpga_write(void *opaque, hwaddr addr, uint64_t val,
                          (((uint32_t)val << shift) & mask);
     if ((addr & ~3) == FPGA_INT_LVL_MASK) {
         combox_fpga_update_irl(s);
+    }    if (addr >= FPGA_MLB_BASE && addr < FPGA_MLB_BASE + FPGA_MLB_SIZE) {
+        mlb_write(s, (addr & ~3) - FPGA_MLB_BASE, s->regs[addr >> 2]);
     }
 }
 
