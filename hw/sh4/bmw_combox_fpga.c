@@ -53,6 +53,14 @@
 #define FPGA_MLB_ID         0x08001c
 #define FPGA_SPI_ID         0x540020
 
+/*
+ * FPGA version, as dev-sysregs checks it against the <fpgaid> lines of
+ * /usr/lib/sysregs-m2ulf-7530.cfg (upper three bytes): year, month, day,
+ * code.  0x090806xx is the newest one listed for device B019.
+ */
+#define FPGA_VERSION        0x000024
+#define FPGA_VERSION_CODE   0x09080601
+
 static const struct {
     uint32_t reg;
     uint8_t id[8];
@@ -130,6 +138,9 @@ static void combox_fpga_write(void *opaque, hwaddr addr, uint64_t val,
                     << shift;
 
     combox_fpga_log(s, "W", addr, size, val);
+    if ((addr & ~3) == FPGA_VERSION) {
+        return;
+    }
     s->regs[addr >> 2] = (s->regs[addr >> 2] & ~mask) |
                          (((uint32_t)val << shift) & mask);
     if ((addr & ~3) == FPGA_INT_LVL_MASK) {
@@ -165,6 +176,7 @@ static void combox_fpga_reset_exit(Object *obj, ResetType type)
     PCIDevice *d = &s->pci;
 
     s->regs[FPGA_INT_LVL_MASK >> 2] = 0x7fff;
+    s->regs[FPGA_VERSION >> 2] = FPGA_VERSION_CODE;
     if (s->bar0_preset) {
         pci_default_write_config(d, PCI_BASE_ADDRESS_0, s->bar0_preset, 4);
         pci_default_write_config(d, PCI_COMMAND,

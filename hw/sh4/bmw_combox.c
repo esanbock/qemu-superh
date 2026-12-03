@@ -244,6 +244,20 @@ static void combox_init(MachineState *machine)
                           qdev_get_gpio_in(DEVICE(s->fpga),
                                            COMBOX_FPGA_IRQ_ETH));
 
+    /*
+     * USB host controller in slot 2 with three functions, as pci-combox.cfg
+     * lists them: an NXP ISP1561 (two OHCI functions 1131:1561 and one
+     * EHCI function 1131:1562).  usbPowerMonitor attaches to it by ID.
+     */
+    for (int fn = 0; fn < 3; fn++) {
+        PCIDevice *usb = pci_new_multifunction(PCI_DEVFN(2, fn),
+                                               fn < 2 ? "pci-ohci" : "usb-ehci");
+
+        pci_realize_and_unref(usb, pci_bus, &error_fatal);
+        pci_config_set_vendor_id(usb->config, 0x1131);
+        pci_config_set_device_id(usb->config, fn < 2 ? 0x1561 : 0x1562);
+    }
+
     if (machine->kernel_filename) {
         combox_load_ifs(s, machine->kernel_filename);
     }

@@ -64,3 +64,5 @@ config BMW_COMBOX
     select SH7785
     select KSZ8841_PCI
     select PFLASH_CFI02
+    select USB_OHCI_PCI
+    select USB_EHCI_PCI
