@@ -222,9 +222,15 @@ static void combox_init(MachineState *machine)
             sysbus_mmio_get_region(SYS_BUS_DEVICE(pcic),
                                    SH7785_PCIC_MMIO_MEM1));
     }
-    /* Windows as the CIC's IPL leaves them; the FPGA BAR is in window 0 */
+    /*
+     * The boot loader's window setup is not run here.  pci-sh7785 knows two
+     * memory ranges, 0xC0000000-0xDFFFFFFF and 0xFD000000-0xFDFFFFFF, and
+     * places the FPGA's 16 MiB BAR at PCI 0xC0000000, while the kernel's
+     * interrupt callouts keep using the FPGA at CPU 0xFD000000.  So both
+     * windows must show PCI 0xC0000000: window 0 its first 16 MiB.
+     */
     sh7785_pcic_preset_windows(pcic,
-        0xDF000000, 0x00FC0000,     /* MBR0/MBMR0: 16 MiB, CPU 0xFD000000 */
+        0xC0000000, 0x00FC0000,     /* MBR0/MBMR0: 16 MiB, CPU 0xFD000000 */
         0xC0000000, 0x1FFC0000,     /* MBR2/MBMR2: 512 MiB at 0xC0000000 */
         0xFE200000, 0x001C0000);    /* IOBR/IOBMR: 2 MiB I/O */
 
@@ -234,7 +240,7 @@ static void combox_init(MachineState *machine)
      * slot 0, the Ethernet chip in slot 3 (interrupt 2, as on the CIC).
      */
     s->fpga = pci_new(PCI_DEVFN(0, 0), TYPE_COMBOX_FPGA);
-    combox_fpga_setup(s->fpga, 0xdf000000, sh7785_irl_input(s->soc));
+    combox_fpga_setup(s->fpga, 0xc0000000, sh7785_irl_input(s->soc));
     pci_realize_and_unref(s->fpga, pci_bus, &error_fatal);
 
     eth = pci_new(PCI_DEVFN(3, 0), "ksz8841-pci");

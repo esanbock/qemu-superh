@@ -22,6 +22,10 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qemu/bitops.h"
+#include "qemu/bswap.h"
+#include "qemu/timer.h"
+#include "chardev/char.h"
+#include "chardev/char-fe.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/irq.h"
 #include "hw/core/resettable.h"
@@ -127,13 +131,45 @@ struct ComboxFpgaState {
         unsigned rx_len, rx_pos;
         uint32_t rx_tag;
     } mlb[MLB_NUM_MODULES];
+    QEMUTimer *mlb_tx_timer;
+    uint32_t mlb_tx_done;   /* bit n: module n owes its "sent" interrupt */
+    /* INIC port messages, to and from the chardev "combox-inic" */
+    CharFrontend inic;
+    GQueue inic_rxq;        /* GByteArray: messages waiting for mod0 */
+    uint8_t inic_in[MLB_FIFO_WORDS * 4];
+    unsigned inic_in_len;
     bool log;
 };
+
+/* COMBOX_MLB_TRACE=1 logs every MediaLB register access and interrupt change. */
+static bool mlb_trace(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("COMBOX_MLB_TRACE") != NULL;
+    }
+    return on;
+}
 
 static void combox_fpga_update_irl(ComboxFpgaState *s)
 {
     uint32_t active = s->pending & ~s->regs[FPGA_INT_LVL_MASK >> 2] & 0x7fff;
 
+    if (mlb_trace()) {
+        static uint32_t last = ~0u;
+        static int cnt;
+        if (active != last && cnt++ < 300) {
+            fprintf(stderr, "[CBX-FPGA] irl active %04x (pending %04x mask %04x)\n",
+                    active, s->pending, s->regs[FPGA_INT_LVL_MASK >> 2] & 0x7fff);
+            for (int i = 0; i < MLB_NUM_MODULES; i++) {
+                fprintf(stderr, " mod%d src %x en %x", i, s->mlb[i].int_source,
+                        s->mlb[i].int_enable);
+            }
+            fprintf(stderr, "\n");
+        }
+        last = active;
+    }
     qemu_set_irq(s->irl, active ? ctz32(active) + 1 : 0);
 }
 
@@ -171,11 +207,99 @@ static void mlb_update_irq(ComboxFpgaState *s)
     combox_fpga_irq_in(s, COMBOX_FPGA_IRQ_MLB, level);
 }
 
+/* Hand the next INIC message to the control receive module, if it is free */
+static void mlb_rx_next(ComboxFpgaState *s)
+{
+    GByteArray *m;
+    unsigned n = 0;     /* control rx */
+
+    if (s->mlb[n].rx_pos < s->mlb[n].rx_len) {
+        return;
+    }
+    s->mlb[n].rx_len = s->mlb[n].rx_pos = 0;
+    s->mlb[n].rx_tag = 0;
+    m = g_queue_pop_head(&s->inic_rxq);
+    if (!m) {
+        return;
+    }
+    for (unsigned i = 0; i < m->len; i++) {
+        if (!(i & 3)) {
+            s->mlb[n].rx[i >> 2] = 0;
+        }
+        s->mlb[n].rx[i >> 2] |= m->data[i] << (24 - 8 * (i & 3));
+    }
+    s->mlb[n].rx_len = DIV_ROUND_UP(m->len, 4);
+    s->mlb[n].rx_tag = 0x00070000 | s->mlb[n].rx_len;
+    s->mlb[n].int_source |= 1;
+    fprintf(stderr, "[CBX-MLB] mod0 rx %u bytes:", m->len);
+    for (unsigned i = 0; i < MIN(m->len, 32); i++) {
+        fprintf(stderr, " %02x", m->data[i]);
+    }
+    fprintf(stderr, "\n");
+    g_byte_array_unref(m);
+}
+
+static int inic_can_receive(void *opaque)
+{
+    ComboxFpgaState *s = opaque;
+
+    return sizeof(s->inic_in) - s->inic_in_len;
+}
+
+/* The stream is a sequence of port messages: 16-bit length, then the rest */
+static void inic_receive(void *opaque, const uint8_t *buf, int size)
+{
+    ComboxFpgaState *s = opaque;
+
+    memcpy(s->inic_in + s->inic_in_len, buf, size);
+    s->inic_in_len += size;
+    for (;;) {
+        unsigned len;
+
+        if (s->inic_in_len < 2) {
+            break;
+        }
+        len = (s->inic_in[0] << 8 | s->inic_in[1]) + 2;
+        if (len > sizeof(s->inic_in)) {
+            s->inic_in_len = 0;         /* out of step: drop */
+            break;
+        }
+        if (s->inic_in_len < len) {
+            break;
+        }
+        g_queue_push_tail(&s->inic_rxq,
+                          g_byte_array_append(g_byte_array_new(),
+                                              s->inic_in, len));
+        memmove(s->inic_in, s->inic_in + len, s->inic_in_len - len);
+        s->inic_in_len -= len;
+    }
+    mlb_rx_next(s);
+    mlb_update_irq(s);
+}
+
+static void mlb_tx_done(void *opaque)
+{
+    ComboxFpgaState *s = opaque;
+
+    for (int i = 0; i < MLB_NUM_MODULES; i++) {
+        if (s->mlb_tx_done & (1u << i)) {
+            s->mlb[i].int_source |= 1;
+        }
+    }
+    s->mlb_tx_done = 0;
+    mlb_update_irq(s);
+}
+
 static bool mlb_read(ComboxFpgaState *s, uint32_t off, uint32_t *val)
 {
     unsigned n = (off - MLB_MOD_BASE) / MLB_MOD_SIZE;
 
     if (off < MLB_MOD_BASE) {
+        static int cnt;
+        if (mlb_trace() && cnt++ < 100) {
+            fprintf(stderr, "[CBX-MLB] R global +%02x = %08x pc=%08x\n", off,
+                    *val, current_cpu ? cpu_env(current_cpu)->pc : 0);
+        }
         return false;
     }
     if (n >= MLB_NUM_MODULES) {
@@ -186,15 +310,33 @@ static bool mlb_read(ComboxFpgaState *s, uint32_t off, uint32_t *val)
     case MLB_MOD_DATA:
         *val = s->mlb[n].rx_pos < s->mlb[n].rx_len ?
                s->mlb[n].rx[s->mlb[n].rx_pos++] : 0;
+        if (n == 0 && s->mlb[n].rx_pos >= s->mlb[n].rx_len) {
+            mlb_rx_next(s);
+            mlb_update_irq(s);
+        }
         break;
     case MLB_MOD_TAG:           *val = s->mlb[n].rx_tag; break;
     case MLB_MOD_CHANNEL:       *val = s->mlb[n].chan; break;
     case MLB_MOD_CONFIG:
         *val = mlb_types[n] << 24 | 4 << 16 | MLB_FIFO_WORDS;
         break;
-    case MLB_MOD_INT_SOURCE:    *val = s->mlb[n].int_source; break;
+    case MLB_MOD_INT_SOURCE:
+        /*
+         * Only enabled sources show: the driver's handler stops at the
+         * first module with its source bit set, and masks just that one.
+         */
+        *val = s->mlb[n].int_source & s->mlb[n].int_enable;
+        break;
     case MLB_MOD_INT_ENABLE:    *val = s->mlb[n].int_enable; break;
     default:                    *val = 0; break;
+    }
+    if (mlb_trace()) {
+        static int cnt;
+        if ((s->mlb[0].rx_tag || n == 0) && cnt++ < 200) {
+            fprintf(stderr, "[CBX-MLB] R mod%u +%02x = %08x pc=%08x\n", n,
+                    off & (MLB_MOD_SIZE - 1), *val,
+                    current_cpu ? cpu_env(current_cpu)->pc : 0);
+        }
     }
     return true;
 }
@@ -204,7 +346,19 @@ static void mlb_write(ComboxFpgaState *s, uint32_t off, uint32_t val)
     unsigned n = (off - MLB_MOD_BASE) / MLB_MOD_SIZE;
 
     if (off < MLB_MOD_BASE || n >= MLB_NUM_MODULES) {
+        if (mlb_trace()) {
+            fprintf(stderr, "[CBX-MLB] W global +%02x = %08x pc=%08x\n", off,
+                    val, current_cpu ? cpu_env(current_cpu)->pc : 0);
+        }
         return;
+    }
+    if (mlb_trace() && (off & (MLB_MOD_SIZE - 1))) {
+        static int cnt;
+        if (cnt++ < 200) {
+            fprintf(stderr, "[CBX-MLB] W mod%u +%02x = %08x pc=%08x\n", n,
+                    off & (MLB_MOD_SIZE - 1), val,
+                    current_cpu ? cpu_env(current_cpu)->pc : 0);
+        }
     }
     switch (off & (MLB_MOD_SIZE - 1)) {
     case MLB_MOD_DATA:
@@ -218,11 +372,33 @@ static void mlb_write(ComboxFpgaState *s, uint32_t off, uint32_t val)
             fprintf(stderr, " %08x", s->mlb[n].tx[i]);
         }
         fprintf(stderr, "\n");
+        if (n == 1 && s->mlb[n].tx_len && qemu_chr_fe_backend_connected(&s->inic)) {
+            uint8_t out[MLB_FIFO_WORDS * 4];
+            unsigned len;
+
+            for (unsigned i = 0; i < s->mlb[n].tx_len; i++) {
+                stl_be_p(out + 4 * i, s->mlb[n].tx[i]);
+            }
+            len = MIN((out[0] << 8 | out[1]) + 2, s->mlb[n].tx_len * 4);
+            qemu_chr_fe_write_all(&s->inic, out, len);
+        }
         s->mlb[n].tx_len = 0;
-        s->mlb[n].int_source |= 1;      /* sent */
+        /*
+         * "Sent" comes a little later: the driver arms its interrupt
+         * handler for the module only after writing the tag.
+         */
+        s->mlb_tx_done |= 1u << n;
+        timer_mod(s->mlb_tx_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 500 * SCALE_US);
+        return;
         break;
     case MLB_MOD_CHANNEL:       s->mlb[n].chan = val; break;
-    case MLB_MOD_INT_SOURCE:    s->mlb[n].int_source &= ~val; break;
+    case MLB_MOD_INT_SOURCE:
+        s->mlb[n].int_source &= ~val;
+        if (s->mlb[n].rx_pos < s->mlb[n].rx_len) {
+            s->mlb[n].int_source |= 1;      /* still a message to fetch */
+        }
+        break;
     case MLB_MOD_INT_ENABLE:    s->mlb[n].int_enable = val; break;
     default:
         return;
@@ -266,6 +442,11 @@ static void combox_fpga_write(void *opaque, hwaddr addr, uint64_t val,
     s->regs[addr >> 2] = (s->regs[addr >> 2] & ~mask) |
                          (((uint32_t)val << shift) & mask);
     if ((addr & ~3) == FPGA_INT_LVL_MASK) {
+        if (mlb_trace()) {
+            fprintf(stderr, "[CBX-FPGA] int mask = %08x pending %08x pc=%08x\n",
+                    s->regs[addr >> 2], s->pending,
+                    current_cpu ? cpu_env(current_cpu)->pc : 0);
+        }
         combox_fpga_update_irl(s);
     }    if (addr >= FPGA_MLB_BASE && addr < FPGA_MLB_BASE + FPGA_MLB_SIZE) {
         mlb_write(s, (addr & ~3) - FPGA_MLB_BASE, s->regs[addr >> 2]);
@@ -285,6 +466,7 @@ static const MemoryRegionOps combox_fpga_ops = {
 static void combox_fpga_realize(PCIDevice *dev, Error **errp)
 {
     ComboxFpgaState *s = COMBOX_FPGA(dev);
+    Chardev *chr;
 
     s->regs = g_malloc0(FPGA_BAR_SIZE);
     s->log = !getenv("COMBOX_FPGA_QUIET");
@@ -292,6 +474,13 @@ static void combox_fpga_realize(PCIDevice *dev, Error **errp)
                           "combox-fpga", FPGA_BAR_SIZE);
     pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->mmio);
     qdev_init_gpio_in(DEVICE(dev), combox_fpga_irq_in, COMBOX_FPGA_NR_IRQS);
+    g_queue_init(&s->inic_rxq);
+    s->mlb_tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mlb_tx_done, s);
+    chr = qemu_chr_find("combox-inic");
+    if (chr && qemu_chr_fe_init(&s->inic, chr, errp)) {
+        qemu_chr_fe_set_handlers(&s->inic, inic_can_receive, inic_receive,
+                                 NULL, NULL, s, NULL, true);
+    }
 }
 
 static void combox_fpga_reset_exit(Object *obj, ResetType type)
@@ -315,6 +504,10 @@ static void combox_fpga_config_write(PCIDevice *dev, uint32_t addr,
     /* Memory decoding stays on; the kernel uses the device before PCI is up */
     if (addr == PCI_COMMAND) {
         val |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+    }
+    if (mlb_trace()) {
+        fprintf(stderr, "[CBX-FPGA] cfg W%d 0x%02x = %08x pc=%08x\n", len, addr,
+                val, current_cpu ? cpu_env(current_cpu)->pc : 0);
     }
     pci_default_write_config(dev, addr, val, len);
 }
