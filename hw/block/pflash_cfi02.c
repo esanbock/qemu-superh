@@ -62,6 +62,7 @@
 enum {
     WCYCLE_CFI              = 7,
     WCYCLE_AUTOSELECT_CFI   = 8,
+    WCYCLE_PROTECT          = 9,
 };
 
 struct PFlashCFI02 {
@@ -82,6 +83,7 @@ struct PFlashCFI02 {
     uint8_t be;
     int wcycle; /* if 0, the flash is read normally */
     int bypass;
+    bool protect_exit;
     int ro;
     uint8_t cmd;
     uint8_t status;
@@ -412,6 +414,10 @@ static uint64_t pflash_read(void *opaque, hwaddr offset, unsigned int width)
         /* Toggle bit 2 during erase, but not program. */
         toggle_dq2(pfl);
         /* fall through */
+    case 0xC0: /* PPB command set: protection status of the sector */
+    case 0xE0: /* DYB command set */
+        ret = pflash_query_response(pfl, 0x01);    /* not protected */
+        break;
     case 0xA0: /* Program */
         /* Toggle bit 6 */
         toggle_dq6(pfl);
@@ -564,6 +570,18 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
         case 0x20:
             pfl->bypass = 1;
             goto do_bypass;
+        case 0xC0: /* PPB command set entry */
+        case 0xE0: /* DYB command set entry */
+            /*
+             * Spansion advanced sector protection (S29GL-P).  Sectors are
+             * never protected here: status reads say so, the set and clear
+             * commands are accepted and ignored, 0x90 0x00 or a reset
+             * leaves the command set.
+             */
+            pfl->cmd = cmd;
+            pfl->wcycle = WCYCLE_PROTECT;
+            pfl->protect_exit = false;
+            return;
         case 0x80: /* Erase */
         case 0x90: /* Autoselect */
         case 0xA0: /* Program */
@@ -725,6 +743,12 @@ static void pflash_write(void *opaque, hwaddr offset, uint64_t value,
         }
         break;
     /* Special values for CFI queries */
+    case WCYCLE_PROTECT:
+        if (pfl->protect_exit && cmd == 0x00) {
+            goto reset_flash;
+        }
+        pfl->protect_exit = cmd == 0x90;
+        return;
     case WCYCLE_CFI:
     case WCYCLE_AUTOSELECT_CFI:
         trace_pflash_write(pfl->name, "invalid write in CFI query mode");
