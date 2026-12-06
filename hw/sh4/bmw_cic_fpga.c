@@ -22,6 +22,8 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "chardev/char.h"
+#include "chardev/char-fe.h"
 #include "hw/pci/pci_device.h"
 #include "hw/core/irq.h"
 #include "hw/core/resettable.h"
@@ -74,6 +76,7 @@
 #define IPC_MAX_WORDS       72
 #define IPC_RXQ_FRAMES      64
 #define IPC_VERSION         0x10
+#define RING_MAX_RECORD     4096
 #define CIC_FPGA_IRQ_IPC    10
 
 /*
@@ -174,6 +177,14 @@ struct CICFpgaState {
     uint8_t most_mpr, most_sbc, most_rx_seq;
     QEMUTimer veh_timer;
     bool veh_notify;
+    uint16_t veh_addr;      /* the invented vehicle node: address, position */
+    uint8_t veh_pos;
+    /* the car's MOST ring, on the chardev "cic-most" (see ring_receive) */
+    CharFrontend ring;
+    bool ring_attached, most_net_on;
+    uint8_t ring_mpr;
+    uint8_t ring_in[2 + RING_MAX_RECORD];
+    unsigned ring_in_len;
     /* iDrive controller (FBlock 0xE5) on the same node */
     bool ctl_notify;
     uint8_t ctl_count;
@@ -473,6 +484,7 @@ static void ipc_ioc_most_neton(void *opaque)
     uint8_t m[2 + 5] = { 5, IOC_CH_MOST, IOC_MOST_EVENT, 0, 32,
                          s->most_mpr, 0 };
 
+    s->most_net_on = true;
     ipc_ioc_send(s, f, sizeof(f));
     ipc_ioc_send(s, m, sizeof(m));
     if (getenv("CIC_MOST_SCAN")) {
@@ -559,15 +571,19 @@ static void ipc_ioc_most(CICFpgaState *s, unsigned len)
 #define MOST_FKT_FBLOCKIDS  0x000
 #define MOST_OP_GET         0x1
 #define MOST_OP_STATUS      0xc
+#define MOST_MAX_DATA       232     /* one IPC frame: length byte <= 255 */
 
 static void most_send(CICFpgaState *s, uint16_t addr, uint8_t fb,
                       uint8_t inst, uint16_t fkt, uint8_t op,
                       const uint8_t *data, unsigned n)
 {
-    uint8_t f[2 + 3 + MOST_HDR_LEN + 64 + 2];
+    uint8_t f[2 + 3 + MOST_HDR_LEN + MOST_MAX_DATA + 2];
     uint8_t *h = f + 5;
 
-    assert(n <= 64);
+    if (n > MOST_MAX_DATA) {
+        fprintf(stderr, "[MOST] message of %u bytes dropped\n", n);
+        return;
+    }
     f[0] = 3 + MOST_HDR_LEN + n + 2;
     f[1] = IOC_CH_MOSTMSG;
     f[2] = s->most_rx_seq++;
@@ -599,7 +615,7 @@ static void most_send(CICFpgaState *s, uint16_t addr, uint8_t fb,
 static unsigned most_node_fblocks(CICFpgaState *s, unsigned pos,
                                   uint8_t *list)
 {
-    if (pos == 1) {
+    if (pos == s->veh_pos) {
         /*
          * A vehicle gateway: FBlock 0x05 "Vehicle", instance 0 (terminal
          * state) and FBlock 0xE5, instance 1 (the iDrive controller).
@@ -637,7 +653,8 @@ static unsigned most_node_fblocks(CICFpgaState *s, unsigned pos,
  * "unknown" and standby when no status arrives for 5 s.  The stand-in
  * sends both once a second after the first notification request.
  */
-#define MOST_NODE_VEHICLE       0x0101
+#define MOST_NODE_VEHICLE       0x0101  /* its address without a ring */
+#define MOST_NODE_VEHICLE_RING  0x01f0  /* and next to the ring's nodes */
 #define MOST_FKT_NOTIFICATION   0x001
 #define MOST_FKT_TERMINAL       0x21f
 #define MOST_FKT_CLAMP          0x220
@@ -646,9 +663,9 @@ static void veh_status(void *opaque)
 {
     CICFpgaState *s = opaque;
 
-    most_send(s, MOST_NODE_VEHICLE, MOST_FB_VEHICLE, 0, MOST_FKT_CLAMP,
+    most_send(s, s->veh_addr, MOST_FB_VEHICLE, 0, MOST_FKT_CLAMP,
               MOST_OP_STATUS, s->veh_clamp, s->veh_clamp_len);
-    most_send(s, MOST_NODE_VEHICLE, MOST_FB_VEHICLE, 0, MOST_FKT_TERMINAL,
+    most_send(s, s->veh_addr, MOST_FB_VEHICLE, 0, MOST_FKT_TERMINAL,
               MOST_OP_STATUS, s->veh_terminal, s->veh_terminal_len);
     timer_mod(&s->veh_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 1000);
 }
@@ -688,7 +705,7 @@ static void ctl_send_rotary(CICFpgaState *s)
                      0x1e, 0x00 };
 
     fprintf(stderr, "[CTL] rotary position %u\n", s->ctl_pos);
-    most_send(s, MOST_NODE_VEHICLE, MOST_FB_CONTROLLER, 1,
+    most_send(s, s->veh_addr, MOST_FB_CONTROLLER, 1,
               MOST_FKT_CTL_ROTARY, MOST_OP_STATUS, d, sizeof(d));
 }
 
@@ -699,7 +716,7 @@ static void ctl_send_button(CICFpgaState *s, bool down, uint8_t dir,
 
     fprintf(stderr, "[CTL] button %s dir %u field 0x%02x bits 0x%02x\n",
             down ? "down" : "up", dir, field, bits);
-    most_send(s, MOST_NODE_VEHICLE, MOST_FB_CONTROLLER, 1,
+    most_send(s, s->veh_addr, MOST_FB_CONTROLLER, 1,
               MOST_FKT_CTL_BUTTON, MOST_OP_STATUS, d, sizeof(d));
 }
 
@@ -723,7 +740,7 @@ static void ctl_send_language(CICFpgaState *s)
     }
     if (s->hmi_lang) {
         fprintf(stderr, "[CTL] language %u\n", s->hmi_lang);
-        most_send(s, MOST_NODE_VEHICLE, MOST_FB_HMI, 1,
+        most_send(s, s->veh_addr, MOST_FB_HMI, 1,
                   MOST_FKT_HMI_LANGUAGE, 0, &s->hmi_lang, 1);
     }
 }
@@ -807,6 +824,115 @@ static const QemuInputHandler ctl_input_handler = {
     .event = ctl_key_event,
 };
 
+/*
+ * The car's MOST ring.  With a chardev "cic-most" (a socket to e90emu's
+ * most.sock or to most_broker) the I/O controller stand-in is a node of
+ * that ring, its timing master: control messages the application sends go
+ * out on it and messages for this node come in.  Records as in e90diag's
+ * c166emu/most_common.h: length[2] (type + payload), type, payload;
+ *   01 HELLO  flags (1 = timing master), name
+ *   02 RING   number of nodes, this node's position
+ *   10 MSG    source[2] target[2] FBlockID InstID FktID[2] OpType data
+ * The invented vehicle node stays, after the ring's nodes: with n nodes on
+ * the ring the application sees n + 1, the last one at MOST_NODE_VEHICLE_RING.
+ */
+#define RING_REC_HELLO      0x01
+#define RING_REC_RING       0x02
+#define RING_REC_MSG        0x10
+#define MOST_NODE_CIC       0x0100
+
+static void ring_send(CICFpgaState *s, uint16_t tgt, uint8_t fb, uint8_t inst,
+                      uint16_t fkt, uint8_t op, const uint8_t *data,
+                      unsigned n)
+{
+    uint8_t r[3 + 9 + MOST_MAX_DATA + 16] = {
+        (1 + 9 + n) >> 8, 1 + 9 + n, RING_REC_MSG,
+        MOST_NODE_CIC >> 8, MOST_NODE_CIC & 0xff, tgt >> 8, tgt,
+        fb, inst, fkt >> 8, fkt, op,
+    };
+
+    memcpy(r + 12, data, n);
+    qemu_chr_fe_write_all(&s->ring, r, 12 + n);
+}
+
+static void ring_layout(CICFpgaState *s, uint8_t mpr)
+{
+    uint8_t old = s->most_mpr;
+
+    s->ring_mpr = mpr;
+    s->veh_pos = mpr;
+    s->veh_addr = MOST_NODE_VEHICLE_RING;
+    s->most_mpr = mpr + 1;
+    fprintf(stderr, "[MOST] ring of %u nodes; the application sees %u\n",
+            mpr, s->most_mpr);
+    if (s->most_net_on && s->most_mpr != old) {
+        /* code 32: the node count changed; the application scans again */
+        uint8_t m[2 + 5] = { 5, IOC_CH_MOST, IOC_MOST_EVENT, 0, 32,
+                             s->most_mpr, old };
+
+        ipc_ioc_send(s, m, sizeof(m));
+    }
+}
+
+static void ring_record(CICFpgaState *s, uint8_t type, const uint8_t *p,
+                        unsigned n)
+{
+    if (type == RING_REC_RING && n >= 2) {
+        ring_layout(s, p[0]);
+    } else if (type == RING_REC_MSG && n >= 9) {
+        uint16_t src = p[0] << 8 | p[1], tgt = p[2] << 8 | p[3];
+        uint16_t fkt = (p[6] << 8 | p[7]) & 0xfff;
+
+        if (tgt != MOST_NODE_CIC && tgt != 0x0400 && tgt != 0x03c8 &&
+            tgt != 0xffff && (tgt & 0xff00) != 0x0300) {
+            return;
+        }
+        fprintf(stderr, "[MOST] ring %04x -> app  %02x.%02x  fkt %03x op %x  "
+                "len %u\n", src, p[4], p[5], fkt, p[8], n - 9);
+        most_send(s, src, p[4], p[5], fkt, p[8], p + 9, n - 9);
+    }
+}
+
+static int ring_can_receive(void *opaque)
+{
+    CICFpgaState *s = opaque;
+
+    return sizeof(s->ring_in) - s->ring_in_len;
+}
+
+static void ring_receive(void *opaque, const uint8_t *buf, int size)
+{
+    CICFpgaState *s = opaque;
+
+    memcpy(s->ring_in + s->ring_in_len, buf, size);
+    s->ring_in_len += size;
+    while (s->ring_in_len >= 3) {
+        unsigned len = (s->ring_in[0] << 8 | s->ring_in[1]) + 2;
+
+        if (len < 3 || len > sizeof(s->ring_in)) {
+            s->ring_in_len = 0;         /* out of step: drop */
+            break;
+        }
+        if (s->ring_in_len < len) {
+            break;
+        }
+        ring_record(s, s->ring_in[2], s->ring_in + 3, len - 3);
+        memmove(s->ring_in, s->ring_in + len, s->ring_in_len - len);
+        s->ring_in_len -= len;
+    }
+}
+
+static void ring_event(void *opaque, QEMUChrEvent event)
+{
+    CICFpgaState *s = opaque;
+    static const uint8_t hello[] = { 0, 5, RING_REC_HELLO, 1, 'c', 'i', 'c' };
+
+    if (event == CHR_EVENT_OPENED) {
+        s->ring_in_len = 0;
+        qemu_chr_fe_write_all(&s->ring, hello, sizeof(hello));
+    }
+}
+
 static void ipc_ioc_mostmsg(CICFpgaState *s, unsigned len)
 {
     unsigned count = ipc_tx_byte(s, 3);
@@ -821,6 +947,7 @@ static void ipc_ioc_mostmsg(CICFpgaState *s, unsigned len)
         uint8_t op = ipc_tx_byte(s, o + 7);
         uint8_t st[4] = { MOST_XMIT_SUCCESS, fkt >> 8, fkt, op };
         unsigned pos = addr - 0x0400;
+        bool own = addr == s->veh_addr || pos == s->veh_pos;
 
         fprintf(stderr, "[MOST] app -> %04x  %02x.%02x  fkt %03x op %x  "
                 "len %u:", addr, fb, inst, fkt, op, plen - MOST_HDR_LEN);
@@ -829,21 +956,31 @@ static void ipc_ioc_mostmsg(CICFpgaState *s, unsigned len)
         }
         fprintf(stderr, "\n");
         most_send(s, addr, fb, inst, MOST_FKT_TXSTATUS, op, st, sizeof(st));
+        if (s->ring_attached && !own && plen >= MOST_HDR_LEN) {
+            uint8_t d[MOST_MAX_DATA + 16];
+            unsigned n = MIN(plen - MOST_HDR_LEN, sizeof(d));
+
+            for (unsigned k = 0; k < n; k++) {
+                d[k] = ipc_tx_byte(s, o + 1 + MOST_HDR_LEN + k);
+            }
+            ring_send(s, addr, fb, inst, fkt, op, d, n);
+        }
         if (fb == MOST_FB_NETBLOCK && fkt == MOST_FKT_FBLOCKIDS &&
-            op == MOST_OP_GET && pos >= 1 && pos < s->most_mpr) {
+            op == MOST_OP_GET && pos >= 1 && pos < s->most_mpr &&
+            (own || !s->ring_attached)) {
             uint8_t list[32];
             unsigned n = most_node_fblocks(s, pos, list);
 
-            most_send(s, 0x0100 + pos, MOST_FB_NETBLOCK, pos,
-                      MOST_FKT_FBLOCKIDS, MOST_OP_STATUS, list, n);
+            most_send(s, own ? s->veh_addr : 0x0100 + pos, MOST_FB_NETBLOCK,
+                      pos, MOST_FKT_FBLOCKIDS, MOST_OP_STATUS, list, n);
         }
-        if (addr == MOST_NODE_VEHICLE && fb == MOST_FB_VEHICLE &&
+        if (addr == s->veh_addr && fb == MOST_FB_VEHICLE &&
             fkt == MOST_FKT_NOTIFICATION && !s->veh_notify) {
             s->veh_notify = true;
             timer_mod(&s->veh_timer,
                       qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 20);
         }
-        if (addr == MOST_NODE_VEHICLE && fb == MOST_FB_CONTROLLER) {
+        if (addr == s->veh_addr && fb == MOST_FB_CONTROLLER) {
             if (fkt == MOST_FKT_NOTIFICATION && op == 0) {
                 /*
                  * Set: control byte, device, then the functions.  A new
@@ -1599,6 +1736,17 @@ static void cic_fpga_realize(PCIDevice *dev, Error **errp)
      * CIC_MOST_MPR=<nodes> changes the count, 0 keeps the network off.
      */
     s->most_mpr = getenv("CIC_MOST_MPR") ? atoi(getenv("CIC_MOST_MPR")) : 2;
+    s->veh_pos = 1;
+    s->veh_addr = MOST_NODE_VEHICLE;
+    {
+        Chardev *chr = qemu_chr_find("cic-most");
+
+        if (chr && qemu_chr_fe_init(&s->ring, chr, errp)) {
+            s->ring_attached = true;
+            qemu_chr_fe_set_handlers(&s->ring, ring_can_receive, ring_receive,
+                                     ring_event, NULL, s, NULL, true);
+        }
+    }
     qemu_input_handler_activate(
         qemu_input_handler_register(DEVICE(dev), &ctl_input_handler));
     s->most_sbc = getenv("CIC_MOST_SBC") ?
