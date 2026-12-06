@@ -19,6 +19,7 @@
 #define COMBOX_FPGA_IRQ_ETH     2   /* "setirq -s 3 -f 0 -i 2", pci-combox.cfg */
 #define COMBOX_FPGA_IRQ_PCI     4   /* slots 0 and 2 */
 #define COMBOX_FPGA_IRQ_MLB     8   /* dev-mlb, as on the CIC */
+#define COMBOX_FPGA_IRQ_SPI     9   /* devc-spi -A0x540000, interrupt 9 */
 
 /* Firmware-style BAR0 placement and the IRL output (level = code + 1). */
 void combox_fpga_setup(PCIDevice *dev, uint32_t bar0, qemu_irq irl);

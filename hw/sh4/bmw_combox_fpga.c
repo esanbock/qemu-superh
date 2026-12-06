@@ -139,7 +139,50 @@ struct ComboxFpgaState {
     uint8_t inic_in[MLB_FIFO_WORDS * 4];
     unsigned inic_in_len;
     bool log;
+    /*
+     * ATmega48 power-micro, reached over the SPI core (devc-spi, interrupt 9).
+     * The combox's VoltTempThread_PowerManagement polls this AVR for battery
+     * voltage / temperature; with no slave modelled, atm48_open's read.msg.cnt
+     * (a transceive of cmd 0x17) returns error 70 (~ECOMM), open retries ~3-5/s
+     * forever, and OnOffCtrl shuts the box down after ~186 s.
+     *
+     * WIP / INCOMPLETE — does not yet stop the shutdown.  This models the SPI
+     * core's hardware TX/RX + interrupt-9 path (a byte to TX +0x10 -> response
+     * latched into RX +0x14 -> IRQ 9; a transaction is command byte + N response
+     * bytes, N = 3 for cmd 0x17 else 4, resp[N-1]=N is the atm48 validity marker,
+     * framed by the select line +0x18 bit 2 and by response-byte count).  BUT a
+     * live register-access trace shows the atm48 uses the +0x00 config-register
+     * BIT-BANG (SCK=0x40, data=bit 0x04), NOT this TX/RX path (986 reads of +0x00
+     * vs 1 of +0x14 in 60 s).  The open gate is the ECOMM the devc-spi bit-bang
+     * transfer returns; the exact readback/completion condition is not yet pinned
+     * (see docs/COMBOX_EMULATOR.md, Update 2026-12-06).  Voltage / temp are fixed,
+     * tunable readings (COMBOX_VOLT / COMBOX_TEMP) — never host sensors.
+     */
+    struct {
+        bool configured;
+        bool trace;
+        uint8_t cmd;             /* command byte of the current transaction */
+        uint8_t resp[8];         /* response bytes queued for read.resp */
+        int resp_len;            /* bytes the command returns (3 or 4) */
+        int xfer_pos;            /* byte index within the CS-framed transaction */
+        int latency;             /* exchanges before the first response byte */
+        uint8_t rx_data;         /* latched RX byte (+0x14) */
+        uint32_t prev_int;       /* previous +0x18, to catch select (bit2) edges */
+        uint32_t volt_cnt;       /* healthy voltage reading (tunable) */
+        uint32_t temp_cnt;       /* healthy temperature reading (tunable) */
+    } atm48;
 };
+
+/* SPI core register block, offsets from the 0x540000 base. */
+#define SPI_BASE        0x540000
+#define SPI_STATUS      0x04     /* bit 0x20 REQ (transfer ready), 0x10 done */
+#define SPI_TX          0x10     /* write a byte to transmit */
+#define SPI_RX          0x14     /* read the received byte ("RXR") */
+#define SPI_INT         0x18     /* bit0 TX int, bit1 RX int, bit2 select/req-int */
+#define SPI_CTRL        0x1c     /* bit2 transmit strobe */
+#define SPI_ST_REQ      0x20
+#define SPI_ST_DONE     0x10
+#define SPI_SELECT_BIT  0x04     /* +0x18 bit 2: slave select / request-int enable */
 
 /* COMBOX_MLB_TRACE=1 logs every MediaLB register access and interrupt change. */
 static bool mlb_trace(void)
@@ -148,6 +191,17 @@ static bool mlb_trace(void)
 
     if (on < 0) {
         on = getenv("COMBOX_MLB_TRACE") != NULL;
+    }
+    return on;
+}
+
+/* COMBOX_SPI_TRACE=1 logs every SPI-core (0x5400xx) register access. */
+static bool spi_trace(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        on = getenv("COMBOX_SPI_TRACE") != NULL;
     }
     return on;
 }
@@ -406,6 +460,103 @@ static void mlb_write(ComboxFpgaState *s, uint32_t off, uint32_t val)
     mlb_update_irq(s);
 }
 
+/* --- ATmega48 power-micro over the SPI core (hardware SPI, interrupt 9) --- */
+
+static uint32_t atm48_env(const char *name, uint32_t def)
+{
+    const char *v = getenv(name);
+    return v ? (uint32_t)strtoul(v, NULL, 0) : def;
+}
+
+static void atm48_init(ComboxFpgaState *s)
+{
+    if (s->atm48.configured) {
+        return;
+    }
+    s->atm48.configured = true;
+    s->atm48.trace = getenv("COMBOX_SPI_TRACE") != NULL;
+    /* Fixed, healthy readings — tunable, never host sensors (a PC rail / CPU
+     * temperature would be meaningless to a 12 V bus and could trip a fault). */
+    s->atm48.volt_cnt = atm48_env("COMBOX_VOLT", 0x0300);   /* ~13.8 V placeholder */
+    s->atm48.temp_cnt = atm48_env("COMBOX_TEMP", 0x0040);   /* ~room temp placeholder */
+    s->atm48.latency  = atm48_env("COMBOX_SPI_LAT", 0);     /* response-byte latency */
+    s->atm48.cmd = 0xff;
+    s->atm48.resp_len = 0;
+    s->atm48.xfer_pos = 0;
+    s->atm48.rx_data = 0;
+}
+
+/* Build the ATmega48 response for a command (atm48 validity: resp[size-1]==size). */
+static void atm48_build_resp(ComboxFpgaState *s, uint8_t cmd)
+{
+    memset(s->atm48.resp, 0, sizeof s->atm48.resp);
+    if (cmd == 0x17) {                      /* read.msg.cnt: 3 bytes, no validity */
+        s->atm48.resp_len = 3;
+        s->atm48.resp[0] = 0;               /* message count = 0 (nothing pending) */
+    } else {                                /* cmd 0x01..0x16: 4 bytes */
+        s->atm48.resp_len = 4;
+        s->atm48.resp[0] = s->atm48.volt_cnt & 0xff;         /* placeholder data */
+        s->atm48.resp[1] = (s->atm48.volt_cnt >> 8) & 0xff;
+        s->atm48.resp[2] = s->atm48.temp_cnt & 0xff;
+        s->atm48.resp[3] = 0x04;            /* validity marker = size */
+    }
+}
+
+/* A byte written to the TX register: run one SPI exchange, latch RX, raise IRQ 9. */
+static void atm48_tx(ComboxFpgaState *s, uint8_t v)
+{
+    int idx;
+
+    atm48_init(s);
+
+    /* Auto-frame: after command + resp_len exchanges, the next byte starts a
+     * new transaction (a safety net alongside the select-line reset). */
+    if (s->atm48.resp_len &&
+        s->atm48.xfer_pos > s->atm48.latency + s->atm48.resp_len) {
+        s->atm48.xfer_pos = 0;
+    }
+
+    if (s->atm48.xfer_pos == 0) {
+        s->atm48.cmd = v;
+        atm48_build_resp(s, v);
+    }
+    idx = s->atm48.xfer_pos - s->atm48.latency;
+    s->atm48.rx_data = (idx >= 0 && idx < s->atm48.resp_len)
+                       ? s->atm48.resp[idx] : 0;
+    s->atm48.xfer_pos++;
+
+    /* Transfer complete: flag REQ + done and raise the SPI interrupt if armed. */
+    s->regs[(SPI_BASE + SPI_STATUS) >> 2] |= SPI_ST_REQ | SPI_ST_DONE;
+    if (s->regs[(SPI_BASE + SPI_INT) >> 2] & 0x7) {
+        combox_fpga_irq_in(s, COMBOX_FPGA_IRQ_SPI, 1);
+    }
+    if (s->atm48.trace) {
+        fprintf(stderr, "[ATM48] tx=%02x cmd=%02x pos=%d rx=%02x int=%x\n",
+                v, s->atm48.cmd, s->atm48.xfer_pos, s->atm48.rx_data,
+                s->regs[(SPI_BASE + SPI_INT) >> 2] & 0x7);
+    }
+}
+
+/* RX register read: return the latched byte, clear REQ, drop the interrupt. */
+static uint32_t atm48_rx(ComboxFpgaState *s)
+{
+    atm48_init(s);
+    s->regs[(SPI_BASE + SPI_STATUS) >> 2] &= ~SPI_ST_REQ;
+    combox_fpga_irq_in(s, COMBOX_FPGA_IRQ_SPI, 0);
+    return s->atm48.rx_data;
+}
+
+/* +0x18 write: the select line (bit 2) rising edge starts a fresh transaction. */
+static void atm48_int_write(ComboxFpgaState *s, uint32_t v)
+{
+    atm48_init(s);
+    if ((v & SPI_SELECT_BIT) && !(s->atm48.prev_int & SPI_SELECT_BIT)) {
+        s->atm48.xfer_pos = 0;
+        s->atm48.cmd = 0xff;
+    }
+    s->atm48.prev_int = v;
+}
+
 static uint64_t combox_fpga_read(void *opaque, hwaddr addr, unsigned size)
 {
     ComboxFpgaState *s = opaque;
@@ -419,11 +570,20 @@ static uint64_t combox_fpga_read(void *opaque, hwaddr addr, unsigned size)
     if (addr >= FPGA_MLB_BASE && addr < FPGA_MLB_BASE + FPGA_MLB_SIZE) {
         mlb_read(s, (addr & ~3) - FPGA_MLB_BASE, &val);
     }
+    if ((addr & ~3) == SPI_BASE + SPI_RX) {
+        val = atm48_rx(s);                       /* received ATmega48 byte */
+    }
     val >>= (addr & 3) * 8;
     if (size < 4) {
         val &= (1u << (size * 8)) - 1;
     }
     combox_fpga_log(s, "R", addr, size, val);
+    if (spi_trace() && addr >= 0x540000 && addr < 0x541000) {
+        fprintf(stderr, "[CBX-SPI] R%u +%03x => %08x pc=%08x pr=%08x\n",
+                size, (uint32_t)(addr - 0x540000), val,
+                current_cpu ? cpu_env(current_cpu)->pc : 0,
+                current_cpu ? cpu_env(current_cpu)->pr : 0);
+    }
     return val;
 }
 
@@ -436,6 +596,12 @@ static void combox_fpga_write(void *opaque, hwaddr addr, uint64_t val,
                     << shift;
 
     combox_fpga_log(s, "W", addr, size, val);
+    if (spi_trace() && addr >= 0x540000 && addr < 0x541000) {
+        fprintf(stderr, "[CBX-SPI] W%u +%03x <= %08x pc=%08x pr=%08x\n",
+                size, (uint32_t)(addr - 0x540000), (uint32_t)val,
+                current_cpu ? cpu_env(current_cpu)->pc : 0,
+                current_cpu ? cpu_env(current_cpu)->pr : 0);
+    }
     if ((addr & ~3) == FPGA_VERSION) {
         return;
     }
@@ -448,7 +614,13 @@ static void combox_fpga_write(void *opaque, hwaddr addr, uint64_t val,
                     current_cpu ? cpu_env(current_cpu)->pc : 0);
         }
         combox_fpga_update_irl(s);
-    }    if (addr >= FPGA_MLB_BASE && addr < FPGA_MLB_BASE + FPGA_MLB_SIZE) {
+    }
+    if ((addr & ~3) == SPI_BASE + SPI_TX) {
+        atm48_tx(s, s->regs[addr >> 2] & 0xff);  /* transmit a byte to the ATmega48 */
+    } else if ((addr & ~3) == SPI_BASE + SPI_INT) {
+        atm48_int_write(s, s->regs[addr >> 2]);  /* select line frames a transaction */
+    }
+    if (addr >= FPGA_MLB_BASE && addr < FPGA_MLB_BASE + FPGA_MLB_SIZE) {
         mlb_write(s, (addr & ~3) - FPGA_MLB_BASE, s->regs[addr >> 2]);
     }
 }
