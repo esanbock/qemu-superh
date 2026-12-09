@@ -427,6 +427,13 @@ static void ipc_ioc_eeprom(CICFpgaState *s, unsigned frame_len)
     uint8_t f[3 + 4 + 255];
 
     if (cmd == 0x01) {
+        if (getenv("CIC_EEPROM_LOG")) {
+            fprintf(stderr, "[E2P] read  0x%04x len %u :", addr, len);
+            for (i = 0; i < len && i < 16; i++) {
+                fprintf(stderr, " %02x", s->ioc_eeprom[(addr + i) % IOC_E2P_SIZE]);
+            }
+            fprintf(stderr, "\n");
+        }
         ipc_ioc_send(s, ack, sizeof(ack));
         f[0] = 1 + 4 + len;
         f[1] = IOC_CH_TUNNEL;
