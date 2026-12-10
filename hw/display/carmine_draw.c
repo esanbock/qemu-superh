@@ -629,9 +629,7 @@ static void carmine_triangle(CarmineDraw *d, const CarmineVertex *v0,
         area = -area;
     }
     carmine_frame(d, &f, d->reg[R_FBR], d->reg[R_XRES]);
-    if (f.bpp != 4) {
-        carmine_draw_log(d, "triangle on a frame that is not 32 bit, MDR0",
-                         d->reg[R_MDR0]);
+    if (f.bpp == 0) {
         return;
     }
     minx = MAX(f.x0, (int)floorf(MIN(v0->x, MIN(v1->x, v2->x))));
@@ -669,7 +667,7 @@ static void carmine_triangle(CarmineDraw *d, const CarmineVertex *v0,
                 c[i] = l0 * v0->c[i] + l1 * v1->c[i] + l2 * v2->c[i];
             }
             src = carmine_fragment(c);
-            dst = ldl_le_p(p);
+            dst = carmine_to_rgba(f.bpp, carmine_load(f.bpp, p));
             if (textured) {
                 float s = l0 * v0->s + l1 * v1->s + l2 * v2->s;
                 float t = l0 * v0->t + l1 * v1->t + l2 * v2->t;
@@ -681,7 +679,12 @@ static void carmine_triangle(CarmineDraw *d, const CarmineVertex *v0,
                 continue;
             }
             src = carmine_blend(d, bm, src, dst, src & 0xff);
-            stl_le_p(p, (src & f.wmask) | (dst & ~f.wmask));
+            if (f.bpp == 4) {
+                stl_le_p(p, (src & f.wmask) | (dst & ~f.wmask));
+            } else {
+                /* 8/16-bit frames: no colour mask (as carmine_put) */
+                carmine_store(f.bpp, p, carmine_from_rgba(f.bpp, src));
+            }
         }
     }
 }
@@ -924,8 +927,19 @@ static void carmine_vertex(CarmineDraw *d, const uint32_t *p)
     }
     v.x = clip[0] * d->vp_xs + d->vp_xo;
     v.y = clip[1] * d->vp_ys + d->vp_yo;
-    if ((d->matrixset & MATRIXSET_PROJ) && v.w <= 0) {
-        /* behind the eye; without view volume clipping it cannot be drawn */
+    /*
+     * Crude near-plane cull.  We do not clip primitives against the view
+     * volume, so a vertex at or just in front of the eye (w at or near 0)
+     * survives the perspective divide as a point at a near-infinite screen
+     * coordinate.  The rasteriser clamps the triangle's bounding box to the
+     * frame, but the box then spans almost the whole frame, so a handful of
+     * such triangles cost millions of edge tests each and can wedge the
+     * synchronous render path long enough for the display watchdog to reset
+     * the head unit.  w for genuinely visible geometry is ~1 here (the map's
+     * w is cleanly bimodal: ~0 or ~1), so discarding w below a small epsilon
+     * drops only near-plane slivers that are off-frame anyway.
+     */
+    if ((d->matrixset & MATRIXSET_PROJ) && v.w <= 0.0625f) {
         v.x = v.y = NAN;
     }
     carmine_emit(d, &v);
@@ -939,12 +953,21 @@ static void carmine_load_mvp(CarmineDraw *d, const uint32_t *p, bool colrow)
     for (i = 0; i < 16; i++) {
         float f = carmine_num(p[i], fixed);
 
-        if (colrow) {
-            d->mvp[i / 4][i % 4] = f;       /* m00 m01 m02 m03 m10 ... */
-        } else {
-            d->mvp[i % 4][i / 4] = f;       /* m00 m10 m20 m30 m01 ... */
-        }
+        /*
+         * Both SetMatrix variants (cmd 0 and cmd 1) deliver the matrix in
+         * column-major order on this hardware.  Every matrix observed in the
+         * display stream - identity, 2D scale/translate, and the navigation
+         * map's rotated/projected transforms - yields a clean [0 0 0 1]
+         * w-row only when read column-major.  Reading cmd 1 row-major (as the
+         * "colrow" flag once implied) transposes the rotation block into the
+         * w-row, so the map's vertices come out with w <= 0 and are wrongly
+         * discarded as "behind the eye" (see carmine_vertex), leaving the map
+         * layer empty.  cmd 0 was already column-major, so UI rendering is
+         * unchanged.
+         */
+        d->mvp[i % 4][i / 4] = f;           /* m00 m10 m20 m30 m01 ... */
     }
+    (void)colrow;
 }
 
 /* ------------------------------------------------------------------ */
