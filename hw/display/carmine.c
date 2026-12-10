@@ -320,6 +320,26 @@ static void carmine_reg_write(void *opaque, hwaddr addr,
         fprintf(stderr, "[Carmine] W%u 0x%06x <= 0x%08x\n", size,
                 (uint32_t)addr, (uint32_t)val);
     }
+    /* CARMINE_REG_TRACE=<file>: every graphics/display register write as
+     * "off val size" (hex). Excludes CTL/DCTL/I2C status polls (off >= 0x200000).
+     * Drawing is normally driven through the FIFO + VRAM display lists, so MMIO
+     * writes to the render/display registers are sparse -- a register-programmed
+     * blit (set src/dst/size/format, then a start/command register) stands out. */
+    if (off < 0x200000) {
+        static FILE *rf;
+        static bool rtried;
+
+        if (!rtried) {
+            rtried = true;
+            if (getenv("CARMINE_REG_TRACE")) {
+                rf = fopen(getenv("CARMINE_REG_TRACE"), "w");
+            }
+        }
+        if (rf) {
+            fprintf(rf, "%06x %08x %u\n", off, (uint32_t)val, size);
+            fflush(rf);
+        }
+    }
     if (off == CARMINE_I2C_REG + CARMINE_I2C_DAR) {
         s->i2c_dar = val;
         return;
@@ -438,7 +458,15 @@ static void carmine_draw_layer(CarmineState *s, int n)
                 uint32_t v = ldl_le_p(vram + off + x * 4);
 
                 p = v >> 8;
-                if (ec == 3) {
+                /* ec==3 is a 32-bit RGBA layer, but per-pixel alpha blending
+                 * only applies when the layer's blend bit (mode bit 31) is set.
+                 * With it clear the layer is opaque and the alpha byte is ignored
+                 * -- e.g. the navigation map layer (L0) fills every pixel with
+                 * land colour 0xAARRGGBB where the low (alpha) byte is 0; treating
+                 * that as transparent drops the whole map to the black plane below.
+                 * The UI layer (L5) sets the bit so its transparent regions still
+                 * let the map show through. */
+                if (ec == 3 && (mode & 0x80000000)) {
                     uint32_t a = v & 0xff;
                     uint32_t d = dst[wx + x];
 
