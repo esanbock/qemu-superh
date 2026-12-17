@@ -30,6 +30,7 @@
 #include "hw/pci-host/sh7785_pcic.h"
 #include "hw/pci/pci.h"
 #include "hw/pci/pci_device.h"
+#include "hw/sh4/bmw_cic_dm642.h"
 #include "hw/core/sysbus.h"
 #include "hw/sh4/bmw_cic_fpga.h"
 #include "net/net.h"
@@ -464,6 +465,35 @@ static void cic_init(MachineState *machine)
             qdev_connect_gpio_out(DEVICE(eth), 0,
                                   qdev_get_gpio_in(DEVICE(s->fpga),
                                                    CIC_FPGA_IRQ_ETH));
+        }
+
+        /*
+         * Video DSP: a TI DM642 (dspipc-dm642.so attaches 104C:9065).  Its
+         * slot is not known either; slot 6 is a single-function one in
+         * pci-l6_B001.cfg, with interrupt source 0.  The PCI server leaves
+         * its BARs alone, so they are placed here, in memory window 2
+         * behind the Carmine.  CIC_NO_DM642 leaves the chip out.
+         */
+        if (!getenv("CIC_NO_DM642")) {
+            PCIDevice *dsp = pci_new(PCI_DEVFN(6, 0), TYPE_CIC_DM642);
+
+            cic_dm642_setup(dsp, 0xd0000000, 0xd0800000,
+                            qdev_get_gpio_in(DEVICE(s->fpga), 0));
+            pci_realize_and_unref(dsp, pci_bus, &error_fatal);
+            /*
+             * The DSP's video port is the second input of the capture
+             * unit (videoctrl-L6.cfg), which devg-carmine takes from the
+             * Carmine's shared RGB/656 port; the first, the 656-only
+             * port, has the analogue video decoder.
+             */
+            if (s->carmine) {
+                typedef bool (*VideoSource)(void *, const uint8_t **, int *,
+                                            int *);
+                extern void carmine_set_video_source(PCIDevice *, int,
+                                                     VideoSource, void *);
+                carmine_set_video_source(s->carmine, 1,
+                                         cic_dm642_video_frame, dsp);
+            }
         }
 
         timer_init_ns(&cic_bar_timer, QEMU_CLOCK_VIRTUAL,

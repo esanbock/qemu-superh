@@ -54,6 +54,15 @@
 #define CARMINE_CTL_REG         0x400000
 
 #define TYPE_CARMINE "carmine"
+
+/*
+ * A video signal on one of the capture inputs: the current picture, two
+ * bytes a pixel in the order Cb Y Cr Y; false while there is no signal.
+ */
+typedef bool (*CarmineVideoSource)(void *opaque, const uint8_t **frame,
+                                   int *width, int *height);
+void carmine_set_video_source(PCIDevice *dev, int input,
+                              CarmineVideoSource fn, void *opaque);
 OBJECT_DECLARE_SIMPLE_TYPE(CarmineState, CARMINE)
 
 struct CarmineState {
@@ -78,6 +87,15 @@ struct CarmineState {
     uint32_t    bar3_preset;
 
     qemu_irq    irq;            /* board interrupt line (INTA#) */
+
+    /* video capture: what is wired to the two input ports */
+    struct {
+        CarmineVideoSource fn;
+        void *opaque;
+    } video_src[2];
+    /* the picture capture controller 0 holds in its buffer */
+    uint32_t    cap_addr;
+    int         cap_w, cap_h;
     QEMUTimer   vsync_timer;
     int         fifo_need;      /* parameter words still expected */
     uint32_t    fifo_arg[2];
@@ -416,6 +434,192 @@ static uint32_t carmine_disp0(CarmineState *s, uint32_t off)
     return s->reg_store[(CARMINE_DISP0_REG + off) >> 2];
 }
 
+/*
+ * Video capture (MB86297 manual, chapter 8), as far as devg-carmine uses
+ * it.  A capture controller takes the picture from one of two input
+ * ports, reduces it and writes it to a buffer in video memory; layer L1
+ * in capture mode shows that buffer, enlarged if asked for.
+ *
+ *   VCCC (write-back block + 0x1ff8)  bit 12 + n: controller n takes the
+ *        shared RGB/656 port instead of the 656-only one
+ *   capture block n (0x200000, 0x280000):
+ *     0x00 VCM   bit 31 enable, bit 30 RGB input, bits 25:24 = 3 capture
+ *     0x04 CSC   reduction, input/output in 5.11 fixed point: vertical in
+ *                the high half, horizontal in the low half
+ *     0x10 CBM   bits 23:16 buffer stride in 64-byte units, bit 29 write
+ *                RGB instead of YCbCr, bit 14 with 24 bits (not modelled),
+ *                bit 13 RGBA order, bit 0x8000000 the blend bit to write
+ *     0x14 CBOA  buffer start, 0x18 CBLA its last raster
+ *     0x1c/0x20  the part of the reduced picture to write: start and end,
+ *                y << 16 | x
+ *     0x48/0x4c  enlargement in L1: source and displayed size,
+ *                (width / 2) << 16 | height
+ *   L1 mode (display block + 0x30): bit 29 capture mode, bit 30 YCbCr;
+ *   L1 extended mode (0x120) bits 25:24 = 2: enlarge.
+ *
+ * The model captures whole pictures, one per display update, always to
+ * the start of the buffer (the chip cycles through the buffer and shows
+ * the newest complete one), and ignores interlace.
+ */
+#define CARMINE_CAP0_REG        0x200000
+#define CARMINE_VCCC            (CARMINE_WB_REG + 0x1ff8)
+#define CAP_VCM                 0x00
+#define CAP_CSC                 0x04
+#define CAP_CBM                 0x10
+#define CAP_CBOA                0x14
+#define CAP_CISTR               0x1c
+#define CAP_CIEND               0x20
+#define CAP_CMSS                0x48
+#define CAP_CMDS                0x4c
+#define VCM_VIE                 0x80000000u
+#define VCM_VIS                 0x40000000u
+#define VCM_CM                  0x03000000u
+#define CBM_CRGB                0x20000000u
+#define CBM_BLEN                0x08000000u
+#define CBM_RGBA                0x00002000u
+#define L1M_CS                  0x20000000u
+#define L1M_YC                  0x40000000u
+#define L1EM_VMAG               0x03000000u
+#define L1EM_VMAG_ON            0x02000000u
+
+void carmine_set_video_source(PCIDevice *dev, int input,
+                              CarmineVideoSource fn, void *opaque)
+{
+    CarmineState *s = CARMINE(dev);
+
+    s->video_src[input & 1].fn = fn;
+    s->video_src[input & 1].opaque = opaque;
+}
+
+static uint32_t carmine_ycc_to_rgb(int y, int cb, int cr)
+{
+    int c = (y - 16) * 298, d = cb - 128, e = cr - 128;
+    int r = (c + 409 * e + 128) >> 8;
+    int g = (c - 100 * d - 208 * e + 128) >> 8;
+    int b = (c + 516 * d + 128) >> 8;
+
+    r = r < 0 ? 0 : r > 255 ? 255 : r;
+    g = g < 0 ? 0 : g > 255 ? 255 : g;
+    b = b < 0 ? 0 : b > 255 ? 255 : b;
+    return r << 16 | g << 8 | b;
+}
+
+/* Capture controller 0: one picture from its input into its buffer. */
+static void carmine_capture(CarmineState *s)
+{
+    const uint32_t *cap = &s->reg_store[CARMINE_CAP0_REG >> 2];
+    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+    uint32_t vcm = cap[CAP_VCM >> 2], cbm = cap[CAP_CBM >> 2];
+    uint32_t hs = cap[CAP_CSC >> 2] & 0xffff, vs = cap[CAP_CSC >> 2] >> 16;
+    uint32_t start = cap[CAP_CISTR >> 2], end = cap[CAP_CIEND >> 2];
+    uint32_t base = cap[CAP_CBOA >> 2];
+    uint32_t stride = ((cbm >> 16) & 0xff) * 64;
+    int input = (s->reg_store[CARMINE_VCCC >> 2] >> 12) & 1;
+    int x0 = start & 0xfff, y0 = (start >> 16) & 0xfff;
+    int x1 = end & 0xfff, y1 = (end >> 16) & 0xfff;
+    const uint8_t *frame;
+    int fw, fh, rw, rh;
+
+    if (!(vcm & VCM_VIE) || (vcm & VCM_CM) != VCM_CM || !stride) {
+        return;
+    }
+    s->cap_addr = base;
+    if ((vcm & VCM_VIS) || !s->video_src[input].fn ||
+        !s->video_src[input].fn(s->video_src[input].opaque, &frame, &fw,
+                                &fh)) {
+        return;         /* no signal: the buffer keeps what it has */
+    }
+    hs = MAX(hs, 0x800);
+    vs = MAX(vs, 0x800);
+    rw = (uint64_t)fw * 2048 / hs;
+    rh = (uint64_t)fh * 2048 / vs;
+    x0 &= ~1;
+    x1 = MIN(x1 | 1, rw - 1);
+    y1 = MIN(y1, rh - 1);
+    if (x1 <= x0 || y1 < y0 || (x1 - x0 + 1) * 2 > stride) {
+        return;
+    }
+    s->cap_w = x1 - x0 + 1;
+    s->cap_h = y1 - y0 + 1;
+    if ((uint64_t)base + (uint64_t)s->cap_h * stride > CARMINE_VRAM_SIZE) {
+        return;
+    }
+    for (int y = y0; y <= y1; y++) {
+        const uint8_t *row = frame + (size_t)((uint64_t)y * vs / 2048) *
+                             fw * 2;
+        uint8_t *dst = vram + base + (size_t)(y - y0) * stride;
+
+        for (int x = x0; x < x1; x += 2, dst += 4) {
+            int sa = (uint64_t)x * hs / 2048;
+            int sb = (uint64_t)(x + 1) * hs / 2048;
+            int ya = row[sa * 2 + 1], yb = row[sb * 2 + 1];
+            int cb = row[(sa & ~1) * 2], cr = row[(sa & ~1) * 2 + 2];
+
+            if (!(cbm & CBM_CRGB)) {
+                dst[0] = cb;
+                dst[1] = ya;
+                dst[2] = cr;
+                dst[3] = yb;
+                continue;
+            }
+            for (int i = 0; i < 2; i++) {
+                uint32_t p = carmine_ycc_to_rgb(i ? yb : ya, cb, cr);
+                uint32_t r = (p >> 19) & 0x1f, g = (p >> 11) & 0x1f;
+                uint32_t b = (p >> 3) & 0x1f, a = !!(cbm & CBM_BLEN);
+
+                stw_le_p(dst + i * 2, cbm & CBM_RGBA ?
+                         r << 11 | g << 6 | b << 1 | a :
+                         a << 15 | r << 10 | g << 5 | b);
+            }
+        }
+    }
+}
+
+/* Layer L1 in capture mode: the capture buffer in the layer's window. */
+static void carmine_draw_capture_layer(CarmineState *s)
+{
+    const CarmineLayerRegs *lr = &carmine_layer_regs[1];
+    const uint32_t *cap = &s->reg_store[CARMINE_CAP0_REG >> 2];
+    uint8_t *vram = memory_region_get_ram_ptr(&s->vram);
+    uint32_t mode = carmine_disp0(s, lr->mode);
+    uint32_t em = carmine_disp0(s, lr->em);
+    uint32_t wp = carmine_disp0(s, lr->em + 4);
+    uint32_t ws = carmine_disp0(s, lr->em + 8);
+    uint32_t stride = ((mode >> 16) & 0xff) * 64;
+    int wx = wp & 0xffff, wy = wp >> 16;
+    int ww = ws & 0xffff, wh = (ws >> 16) + 1;
+    int sw = s->cap_w, sh = s->cap_h, dw = sw, dh = sh;
+
+    if ((em & L1EM_VMAG) == L1EM_VMAG_ON) {
+        sw = (cap[CAP_CMSS >> 2] >> 16) * 2;
+        sh = cap[CAP_CMSS >> 2] & 0xffff;
+        dw = (cap[CAP_CMDS >> 2] >> 16) * 2;
+        dh = cap[CAP_CMDS >> 2] & 0xffff;
+    }
+    if (!ww) {
+        ww = s->width;
+        wh = s->height;
+    }
+    if (!stride || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        !(mode & L1M_YC) ||
+        (uint64_t)s->cap_addr + (uint64_t)sh * stride > CARMINE_VRAM_SIZE) {
+        return;
+    }
+    for (int y = 0; y < wh && y < dh && wy + y < s->height; y++) {
+        const uint8_t *row = vram + s->cap_addr +
+                             (size_t)(y * sh / dh) * stride;
+        uint32_t *dst = s->shadow + (wy + y) * s->width;
+
+        for (int x = 0; x < ww && x < dw && wx + x < s->width; x++) {
+            int sx = x * sw / dw;
+            const uint8_t *p = row + (sx & ~1) * 2;
+
+            dst[wx + x] = 0xff000000 |
+                          carmine_ycc_to_rgb(p[sx & 1 ? 3 : 1], p[0], p[2]);
+        }
+    }
+}
+
 static void carmine_draw_layer(CarmineState *s, int n)
 {
     const CarmineLayerRegs *lr = &carmine_layer_regs[n];
@@ -431,6 +635,10 @@ static void carmine_draw_layer(CarmineState *s, int n)
     int wx = 0, wy = 0, ww = s->width, wh = (mode & 0xfff) + 1;
     int x, y;
 
+    if (n == 1 && (mode & L1M_CS)) {
+        carmine_draw_capture_layer(s);
+        return;
+    }
     if (em & 1) {
         wx = wp & 0xffff;
         wy = wp >> 16;
@@ -551,6 +759,7 @@ static bool carmine_display_update(void *opaque)
         s->surface_set = true;
     }
 
+    carmine_capture(s);
     if (!(dcm1 & 0x80000000) || !(dcm1 & 0x00ff0000)) {
         carmine_test_card(s);       /* display or all layers off */
     } else {
@@ -566,6 +775,37 @@ static bool carmine_display_update(void *opaque)
             if (dcm1 & (0x10000u << n)) {
                 carmine_draw_layer(s, n);
             }
+        }
+    }
+    /*
+     * CARMINE_FRAMECAP=1: one line per displayed frame giving the two map-
+     * capable layers' display addresses and a distinct-colour count sampled
+     * over the composited map area.  Lets the map's detail be watched as it
+     * appears/vanishes with correct frame timing (slow pmemsave cannot).
+     */
+    {
+        static int framecap = -1;
+        if (framecap < 0) {
+            framecap = getenv("CARMINE_FRAMECAP") != NULL;
+        }
+        if (framecap) {
+            uint32_t seen[600];
+            int ns = 0, xx, yy, j;
+            for (yy = 60; yy < 440 && yy < s->height; yy += 6) {
+                for (xx = 80; xx < 760 && xx < s->width; xx += 6) {
+                    uint32_t c = s->shadow[yy * s->width + xx];
+                    int found = 0;
+                    for (j = 0; j < ns; j++) {
+                        if (seen[j] == c) { found = 1; break; }
+                    }
+                    if (!found && ns < 600) {
+                        seen[ns++] = c;
+                    }
+                }
+            }
+            fprintf(stderr, "[FRAME] L0da=0x%08x L5da=0x%08x mapcolors=%d\n",
+                    carmine_disp0(s, carmine_layer_regs[0].da),
+                    carmine_disp0(s, carmine_layer_regs[5].da), ns);
         }
     }
     qemu_console_update(s->con, 0, 0, s->width, s->height);

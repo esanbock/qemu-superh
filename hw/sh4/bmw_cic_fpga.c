@@ -190,6 +190,7 @@ struct CICFpgaState {
     uint8_t ctl_count;
     uint8_t hmi_lang;
     uint16_t ctl_pos;
+    uint16_t ctl_hidden;        /* turns made while diverted */
     uint8_t veh_clamp[24], veh_terminal[24];
     unsigned veh_clamp_len, veh_terminal_len;
     /* audio DSP stand-in */
@@ -706,12 +707,57 @@ static void veh_status(void *opaque)
 #define CTL_FIELD_TILT          0x1d
 #define CTL_FIELD_PRESS         0x1e
 
+/*
+ * CIC_CTL_EVENTS=<file>: the controller events are also appended to this
+ * file, one line each and flushed at once, for a host program that wants to
+ * follow the controller (the general log is capped and far too busy).
+ *
+ * While a file "<file>.divert" exists the events go to that file only and
+ * not to the CIC: the host program has the controller to itself (the BMW
+ * menu under a projected picture does not move).  The CIC does not see the
+ * turns made meanwhile, its knob position goes on where it was.
+ */
+static char *ctl_divert_path;
+
+static bool ctl_diverted(void)
+{
+    return ctl_divert_path && access(ctl_divert_path, F_OK) == 0;
+}
+
+static void G_GNUC_PRINTF(1, 2) ctl_event(const char *fmt, ...)
+{
+    static FILE *f;
+    static bool tried;
+    va_list ap;
+
+    if (!tried) {
+        const char *path = getenv("CIC_CTL_EVENTS");
+
+        tried = true;
+        f = path && *path ? fopen(path, "a") : NULL;
+        if (f) {
+            ctl_divert_path = g_strdup_printf("%s.divert", path);
+        }
+        if (f) {
+            setvbuf(f, NULL, _IOLBF, 0);
+        }
+    }
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    if (f) {
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+    }
+}
+
 static void ctl_send_rotary(CICFpgaState *s)
 {
-    uint8_t d[7] = { 0x01, 0x1d, s->ctl_count++, s->ctl_pos >> 8, s->ctl_pos,
-                     0x1e, 0x00 };
+    uint16_t pos = s->ctl_pos - s->ctl_hidden;
+    uint8_t d[7] = { 0x01, 0x1d, s->ctl_count++, pos >> 8, pos, 0x1e, 0x00 };
 
-    fprintf(stderr, "[CTL] rotary position %u\n", s->ctl_pos);
+    ctl_event("[CTL] rotary position %u\n", s->ctl_pos);
     most_send(s, s->veh_addr, MOST_FB_CONTROLLER, 1,
               MOST_FKT_CTL_ROTARY, MOST_OP_STATUS, d, sizeof(d));
 }
@@ -721,8 +767,11 @@ static void ctl_send_button(CICFpgaState *s, bool down, uint8_t dir,
 {
     uint8_t d[7] = { 0x01, 0x1d, s->ctl_count++, down, dir, field, bits };
 
-    fprintf(stderr, "[CTL] button %s dir %u field 0x%02x bits 0x%02x\n",
-            down ? "down" : "up", dir, field, bits);
+    ctl_event("[CTL] button %s dir %u field 0x%02x bits 0x%02x\n",
+              down ? "down" : "up", dir, field, bits);
+    if (ctl_diverted()) {
+        return;
+    }
     most_send(s, s->veh_addr, MOST_FB_CONTROLLER, 1,
               MOST_FKT_CTL_BUTTON, MOST_OP_STATUS, d, sizeof(d));
 }
@@ -821,7 +870,12 @@ static void ctl_key_event(DeviceState *dev, QemuConsole *src,
     }
     if (turn && down) {
         s->ctl_pos += turn;
-        ctl_send_rotary(s);
+        if (ctl_diverted()) {
+            s->ctl_hidden += turn;
+            ctl_event("[CTL] rotary position %u\n", s->ctl_pos);
+        } else {
+            ctl_send_rotary(s);
+        }
     }
 }
 

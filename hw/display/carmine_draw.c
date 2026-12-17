@@ -938,9 +938,50 @@ static void carmine_vertex(CarmineDraw *d, const uint32_t *p)
      * the head unit.  w for genuinely visible geometry is ~1 here (the map's
      * w is cleanly bimodal: ~0 or ~1), so discarding w below a small epsilon
      * drops only near-plane slivers that are off-frame anyway.
+     *
+     * Diagnostic hooks: CARMINE_NEARCULL overrides the epsilon (set 0 to keep
+     * near-plane geometry), CARMINE_TRICOUNT=1 prints a 1 Hz tally of vertex
+     * fates so motion vs idle can be compared live.
      */
-    if ((d->matrixset & MATRIXSET_PROJ) && v.w <= 0.0625f) {
-        v.x = v.y = NAN;
+    {
+        static int diag_init;
+        static float nearcull;
+        static int tricount;
+
+        if (!diag_init) {
+            const char *e = getenv("CARMINE_NEARCULL");
+            nearcull = e ? (float)atof(e) : 0.0625f;
+            tricount = getenv("CARMINE_TRICOUNT") != NULL;
+            diag_init = 1;
+        }
+        if (tricount) {
+            static unsigned long long tot, behind, nearp, onscr, offscr;
+            static time_t last;
+            bool proj = (d->matrixset & MATRIXSET_PROJ) != 0;
+            float fw = d->reg[R_XRES] ? (float)d->reg[R_XRES] : 1584.0f;
+            time_t now;
+
+            tot++;
+            if (proj && v.w <= 0.0f) {
+                behind++;
+            } else if (proj && v.w <= nearcull) {
+                nearp++;
+            } else if (v.x >= 0 && v.x < fw && v.y >= 0 && v.y < 1200.0f) {
+                onscr++;
+            } else {
+                offscr++;
+            }
+            now = time(NULL);
+            if (now != last) {
+                last = now;
+                fprintf(stderr, "[TRI] total=%llu behind=%llu near=%llu "
+                        "onscreen=%llu offscreen=%llu\n",
+                        tot, behind, nearp, onscr, offscr);
+            }
+        }
+        if ((d->matrixset & MATRIXSET_PROJ) && v.w <= nearcull) {
+            v.x = v.y = NAN;
+        }
     }
     carmine_emit(d, &v);
 }
